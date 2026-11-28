@@ -2152,7 +2152,7 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 		// Obtained lock, execute migration in a goroutine
 		db.telemetry.Load().logMigrationAttempt(ctx, db.driverName, sequenceName, fileNames[seqNum])
 		if lease == nil {
-			lease, leasedAt, err = db.openLeasePool(ctx, sequenceName, seqNum, owner)
+			lease, leasedAt, err = db.chooseLeasePool(ctx, sequenceName, seqNum, owner, leasedAt)
 		} else if time.Since(leasedAt) >= migrationLockRenewal {
 			// The lease is already due its first extension, which may come too late to keep it: the run starts on a
 			// new one
@@ -2487,17 +2487,18 @@ func newMigrationOwner() string {
 	return hex.EncodeToString(b)
 }
 
-// openLeasePool opens the pool that extends a running migration's lock and marks complete a file run outside a
-// transaction, and renews through it the lock that owner took on migration seqNum, returning when the new lease began.
-// It is apart from the caller's pool, which the migration may be holding every connection of - a pool of one, say -
-// so that an extension never waits for the migration it extends. A new pool on the same DSN does not always reach the
-// caller's sequel_migrations: not a SQLite database that only its own connection can reach, nor one that the caller's
-// session points elsewhere, as with a search_path set on a pool of one. A renewal through the new pool proves that it
-// does; one that fails is made through the caller's pool instead, which then keeps the lock.
-func (db *DB) openLeasePool(ctx context.Context, sequenceName string, seqNum int, owner string) (*DB, time.Time, error) {
+// chooseLeasePool returns the pool that extends a running migration's lock and marks complete a file run outside a
+// transaction, having renewed through it the lock that owner took on migration seqNum at leasedAt, and when the lease
+// it keeps began. It opens a pool of its own, apart from the caller's, which the migration may be holding every
+// connection of - a pool of one, say - so that an extension never waits for the migration it extends. A new pool on
+// the same DSN does not always reach the caller's sequel_migrations: not a SQLite database that only its own
+// connection can reach, nor one that the caller's session points elsewhere, as with a search_path set on a pool of
+// one. A renewal through the new pool proves that it does; if it fails, the renewal is made through the caller's pool,
+// which is returned instead.
+func (db *DB) chooseLeasePool(ctx context.Context, sequenceName string, seqNum int, owner string, leasedAt time.Time) (*DB, time.Time, error) {
 	sqlDB, err := sql.Open(physicalDriverName(db.driverName), db.dataSourceName)
 	if err != nil {
-		return nil, time.Now(), errors.Trace(err)
+		return nil, leasedAt, errors.Trace(err)
 	}
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
@@ -2518,10 +2519,11 @@ func (db *DB) openLeasePool(ctx context.Context, sequenceName string, seqNum int
 	return db, renewedAt, nil
 }
 
-// renewMigrationLease starts a new lease on the lock of migration seqNum through ex, as long as it is still owned by
-// owner, and returns when it began. It requires the renewal to come back before the new lease's deadline for an
-// extension, so that a run started on it can be stopped before it lapses. A statement that waited longer, on a row
-// lock say, may have written a lease that has already lapsed, since PostgreSQL fixes NOW() when a statement starts.
+// renewMigrationLease renews the lock of migration seqNum through ex before a run starts on it, as long as it is
+// still owned by owner, and returns when the new lease began, or would have. Unlike an extension, which is bounded by
+// the lease it extends, it is bounded by the new lease's deadline for an extension, and fails if it comes back later,
+// so that a run started on it can be stopped before it lapses. A statement that waited longer, on a row lock say, may
+// have written a lease that has already lapsed, since PostgreSQL fixes NOW() when a statement starts.
 func renewMigrationLease(ctx context.Context, ex *DB, sequenceName string, seqNum int, owner string) (time.Time, error) {
 	renewedAt := time.Now()
 	deadline := renewedAt.Add(migrationLease - migrationLeaseMargin)
@@ -2536,15 +2538,16 @@ func renewMigrationLease(ctx context.Context, ex *DB, sequenceName string, seqNu
 	return renewedAt, err
 }
 
-// extendMigrationLock extends the lock of a running migration, as long as it is still owned by owner. A variable, so
-// that a test can make it fail.
+// extendMigrationLock extends the lock of a running migration, as long as it is still owned by owner, under the
+// deadline its caller sets from the lease being extended. A variable, so that a test can make it fail.
 var extendMigrationLock = func(ctx context.Context, db *DB, sequenceName string, seqNum int, owner string) error {
 	return retryContention(func() error {
 		return renewMigrationLock(ctx, db, sequenceName, seqNum, owner)
 	})
 }
 
-// renewMigrationLock starts a new lease on the lock of a migration, as long as it is still owned by owner.
+// renewMigrationLock starts a new lease on the lock of a migration in one statement, as long as it is still owned by
+// owner. extendMigrationLock and renewMigrationLease retry it on contention, each under its own deadline.
 func renewMigrationLock(ctx context.Context, ex Executor, sequenceName string, seqNum int, owner string) error {
 	res, err := ex.ExecContext(ctx,
 		`UPDATE sequel_migrations SET locked_before=DATE_ADD_MILLIS(NOW_UTC(), 15000) WHERE seq_name=? AND seq_num=? AND locked_by=?`,

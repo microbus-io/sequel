@@ -785,16 +785,7 @@ func (r *Row) Scan(dest ...any) error {
 	if r.shortErr != nil {
 		return r.shortErr
 	}
-	err := r.Row.Scan(dest...)
-	r.complete(err)
-	if r.tx != nil {
-		err = endedContext(r.ctx, err)
-	}
-	r.latch(err)
-	if r.conn != nil {
-		return r.conn.observe(r.ctx, traceErr(err))
-	}
-	return traceErr(err)
+	return r.result(r.Row.Scan(dest...))
 }
 
 // Err shadows sql.Row.Err, finishes instrumentation with the query error, and latches it, so a caller that
@@ -803,7 +794,13 @@ func (r *Row) Err() error {
 	if r.shortErr != nil {
 		return r.shortErr
 	}
-	err := r.Row.Err()
+	return r.result(r.Row.Err())
+}
+
+// result finishes the operation with err, which telemetry sees as the driver reported it, and returns what the caller
+// sees: in a transaction, the context's error in place of a statement pgx did not send, latched into it; on a Conn,
+// the Conn's verdict on a lost connection.
+func (r *Row) result(err error) error {
 	r.complete(err)
 	if r.tx != nil {
 		err = endedContext(r.ctx, err)

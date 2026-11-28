@@ -854,38 +854,38 @@ arguments. Caching gives the same steady-state saving with immutable strings.
 A migration runs in a goroutine while `Migrate` extends its 15-second lock every 5 seconds. Three things keep a second
 runner from running it too, each the fix for a way it once did:
 
-- **The extension does not share the caller's pool** (`openLeasePool`). It once ran on the same pool as the
+- **The extension does not share the caller's pool** (`chooseLeasePool`). It once ran on the same pool as the
   migration, so with `SetMaxOpenConns(1)` a long statement held the only connection, the extension waited for it, and
   the lease lapsed while the first runner was still at work; a second runner took it and both ran the migration. The
   lease pool is a second `*sql.DB` on the same DSN, capped at one connection and closed when `Migrate` returns. It is
-  not opened with `Open`, so closing it releases no testing database, and it borrows the caller's telemetry. A new
-  pool on the same DSN does not always reach the caller's `sequel_migrations`: a SQLite database that only its own
-  connection can reach (in memory without `cache=shared`, or a temporary one) is a new, empty one from another pool,
-  and a caller's session can point elsewhere (a `search_path` set on a pool of one, a MySQL `USE`). So the first file
-  renews its lock through the new pool before it runs, which proves the pool reaches the runner's own lock row, and
-  through the caller's pool if that fails, which then keeps the lock as it did before the lease pool. Reading the DSN
-  was tried first and missed `file:` and a percent-encoded `:memory:`, and a check on SQLite alone missed the session's
-  schema; either way every mark failed on a missing table. The check is a renewal, not a read, because the new pool's
-  first connection sits between taking the lock and running the file, the one round trip there: a read that stalled
-  past the lease then fell back and ran a file another runner had taken and completed. A renewal requires the lock to
-  still name the runner, so a lapsed lease is kept only if no one took it, and the lease restarts when the run does.
-  The fallback brings back the pool-of-one wait for those callers only.
-  `TestMigrate_ExtendsItsLockWhileHoldingEveryConnection` fails with a shared pool,
-  `TestMigrate_APrivateSQLiteDatabaseKeepsItsLockOnTheCallersPool` with the DSN test,
-  `TestMigrate_KeepsItsLockInTheSessionsSchema` (fixtures) with the SQLite-only check, and
-  `TestMigrate_DoesNotRunALockTakenBeforeTheRun` with a read.
+  not opened with `Open`, so closing it releases no testing database, and it borrows the caller's telemetry.
+- **The lease pool is used only once a renewal through it succeeds.** A new pool on the same DSN does not always reach
+  the caller's `sequel_migrations`: a SQLite database that only its own connection can reach (in memory without
+  `cache=shared`, or a temporary one) is a new, empty one from another pool, and a caller's session can point
+  elsewhere (a `search_path` set on a pool of one, a MySQL `USE`). So the first file's lock is renewed through the new
+  pool before the file runs, which proves the pool reaches the runner's own lock row, and through the caller's pool if
+  that fails, which then keeps the lock, at the cost of the pool-of-one wait above for those callers. Up to v1.20, a
+  DSN that read as private in memory kept the lock on the caller's pool instead; the test missed `file:` and a
+  percent-encoded `:memory:`, and no DSN shows a session's schema, so the extensions went to a table that was not there
+  and a migration past 5s failed. Reading the lock row instead of renewing it would not do: the new pool's first
+  connection is the one round trip between taking the lock and running the file, and a read that stalled past the
+  lease would fall back and run a file that another runner had taken meanwhile. A renewal requires the lock to still
+  name the runner, so a lapsed lease is kept only if no one took it, and the lease restarts as the run does.
+  `TestMigrate_ExtendsItsLockWhileHoldingEveryConnection` fails with a shared pool, and
+  `TestMigrate_APrivateSQLiteDatabaseKeepsItsLockOnTheCallersPool`, `TestMigrate_KeepsItsLockInTheSessionsSchema`
+  (fixtures) and `TestMigrate_DoesNotRunALockTakenBeforeTheRun` without the renewal.
 - **Each extension must succeed before the lease it extends lapses.** It runs under a deadline of the last lease's
   start plus 15s, less a 2s margin, taken from before the statement that set it, so the local deadline is never later
   than the server's. Extensions are due 5s after the lease began, not 5s after the run started, and a run does not
   start on a lease already due one: it is renewed first (`renewMigrationLease`). A renewal counts only if it comes
-  back before its own deadline, since on PostgreSQL `NOW()` is fixed when the statement starts, and a renewal that
-  waited out the lease on a row lock wrote a lease that had already lapsed; a second runner took it and both ran the
-  file. `TestMigrate_DoesNotRunOnALateRenewal` pins it. An extension that fails or misses the deadline cancels the run's context and waits for the
-  goroutine before giving the lock up, unless the run's transaction has taken the lock over (below). Cancelling stops
-  the statements after the one in flight; whether the in-flight one stops is the driver's and server's business
-  (MySQL closes the connection, and the server may finish a DDL anyway). That in-flight statement is the one
-  remaining way two runners can overlap outside a transaction; nothing short of a server-side lock held for the
-  statement's lifetime prevents it.
+  back before its own deadline, since on PostgreSQL `NOW()` is fixed when the statement starts: a renewal that waited
+  out the lease on a row lock would write a lease that had already lapsed, which a second runner could take while this
+  one ran the file. `TestMigrate_DoesNotRunOnALateRenewal` pins it. An extension that fails or misses the deadline
+  cancels the run's context and waits for the goroutine before giving the lock up, unless the run's transaction has
+  taken the lock over (below). Cancelling stops the statements after the one in flight; whether the in-flight one
+  stops is the driver's and server's business (MySQL closes the connection, and the server may finish a DDL anyway).
+  That in-flight statement is the one remaining way two runners can overlap outside a transaction; nothing short of a
+  server-side lock held for the statement's lifetime prevents it.
 - **The lock has an owner** (`locked_by`, a random token per `Migrate` call). Extending, releasing and completing are
   conditional on the lock still naming the runner, so a runner that lost its lock - a process paused past its lease,
   say - fails with `errMigrationLockLost` rather than recording the migration as done. MySQL counts only the rows an
@@ -924,7 +924,7 @@ always has. `TestMigrate_AWaitingRunnerOutlastsATransaction` pins it.
 fixing the files later reran nothing. Duplicates at or below the watermark are not checked: that number is decided,
 and failing a deployed application's startup over it repairs nothing.
 
-**The caller's context bounds the call, except the lease and its release.** `Migrate` once began from
+**The caller's context bounds the call, except what keeps the lock and records the work.** `Migrate` once began from
 `context.Background()` and its bookkeeping took no context, so a waiting runner polled for as long as another's
 migration ran, nothing the caller passed could stop either, and its span began a trace of its own. Now every statement
 and the poll take `ctx`, and `runCtx` derives from it, so a cancellation stops the statement in flight and on `pgx`,
@@ -938,8 +938,8 @@ neither. A `COMMIT` that `database/sql` pre-empted by rolling back on the ended 
 - **The mark of a file run outside a transaction** is made once its statements have run, under a lease's length of
   its own. Its statements are done, and an unrecorded file runs again on the next `Migrate`: a one-statement
   `CREATE TABLE` then failed on "already exists" on every start. It goes through the lease pool, whose connection is
-  idle once the run returns: on the caller's pool, an application holding every connection made the mark wait out its
-  timeout, and the file ran again. (Before `ctx`, the mark had no deadline at all.)
+  idle once the run returns, so that its timeout is not spent waiting while the application holds every connection of
+  its own pool.
 - **The release runs after `ctx` ends, up to the lease's end** (`releaseMigrationLock`). Without it, every other
   runner waits out a lock that no one holds; past the lease's end the lock has lapsed anyway. Every failure after the
   lock may have been taken releases it: a failed run or mark, and a lock-taking `UPDATE` whose reply `ctx` cut off,
@@ -952,11 +952,12 @@ A cancelled statement may still finish on the server after `Migrate` has returne
 driver only closes the connection, and pgx's default context handler sets a deadline on the socket and sends the
 `CancelRequest` from a goroutine after the call has returned, so a statement near its end can beat it. That is the
 in-flight overlap above, which the caller can now cause as well as a failed extension. SQL Server's attention and
-SQLite's interrupt complete before the call returns. `TestMigrate_ContextEndsTheWaitForALock` and `TestMigrate_ContextStopsARunningMigration`
-(fixtures) pin the wait and the run, `TestMigrate_MarksAFileThatRanBeforeTheContextEnded` the mark, and
-`TestMigrate_ARollbackBeforeTheCommitReportsTheContext` the pre-empted `COMMIT`,
-`TestMigrate_MarksWhileTheApplicationHoldsThePool` the mark's pool, and `TestMigrate_ExtendsItsLockUntilAStoppedRunReturns`
-the lease outliving `ctx`.
+SQLite's interrupt complete before the call returns.
+
+Pinned by `TestMigrate_ContextEndsTheWaitForALock` (the wait), `TestMigrate_ContextStopsARunningMigration` (fixtures,
+the run), `TestMigrate_ExtendsItsLockUntilAStoppedRunReturns` (the lease),
+`TestMigrate_MarksAFileThatRanBeforeTheContextEnded` and `TestMigrate_MarksWhileTheApplicationHoldsThePool` (the
+mark), and `TestMigrate_ARollbackBeforeTheCommitReportsTheContext` (the pre-empted `COMMIT`).
 
 ## A migration file of several statements runs in one transaction (`runMigrationInTx`)
 
