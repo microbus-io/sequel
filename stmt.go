@@ -159,8 +159,6 @@ func (s *Stmt) QueryRowContext(ctx context.Context, args ...any) *Row {
 		func(ctx context.Context, _ string) *sql.Row {
 			return s.Stmt.QueryRowContext(ctx, args...)
 		})
-	if s.conn != nil {
-		row.conn, row.connCtx = s.conn, ctx
-	}
+	row.conn = s.conn
 	return row
 }

@@ -709,7 +709,7 @@ func instrumentQueryRow(t *telemetry, rtt time.Duration, ctx context.Context, pq
 	// below is issued with that same context, so the driver surfaces the cancellation at Scan - which is
 	// where a QueryRow error surfaces in any case.
 	_ = simulateRTT(op.ctx, rtt)
-	return &Row{Row: run(op.ctx, pq.text), op: op, tx: tx}
+	return &Row{Row: run(op.ctx, pq.text), op: op, tx: tx, ctx: ctx}
 }
 
 // instrumentTxOp wraps a transaction lifecycle operation - BEGIN, COMMIT, ROLLBACK. database/sql exposes
@@ -765,9 +765,9 @@ type Row struct {
 	// shortErr without touching the database, and op is zero.
 	shortErr error
 	done     bool
-	// conn is the Conn the query ran on, which a lost connection marks lost; connCtx is the query's context.
-	conn    *Conn
-	connCtx context.Context
+	// ctx is the query's context, and conn the Conn the query ran on, which a lost connection marks lost.
+	ctx  context.Context
+	conn *Conn
 }
 
 // latch records a non-nil error into the owning transaction, when there is one. sql.ErrNoRows is exempt -
@@ -787,9 +787,12 @@ func (r *Row) Scan(dest ...any) error {
 	}
 	err := r.Row.Scan(dest...)
 	r.complete(err)
+	if r.tx != nil {
+		err = endedContext(r.ctx, err)
+	}
 	r.latch(err)
 	if r.conn != nil {
-		return r.conn.observe(r.connCtx, traceErr(err))
+		return r.conn.observe(r.ctx, traceErr(err))
 	}
 	return traceErr(err)
 }
@@ -802,9 +805,12 @@ func (r *Row) Err() error {
 	}
 	err := r.Row.Err()
 	r.complete(err)
+	if r.tx != nil {
+		err = endedContext(r.ctx, err)
+	}
 	r.latch(err)
 	if r.conn != nil {
-		return r.conn.observe(r.connCtx, traceErr(err))
+		return r.conn.observe(r.ctx, traceErr(err))
 	}
 	return traceErr(err)
 }

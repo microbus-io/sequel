@@ -27,7 +27,7 @@ import "github.com/microbus-io/sequel"
 db, err := sequel.Open("", "root:root@tcp(127.0.0.1:3306)/mydb")
 
 // Run migrations
-err = db.Migrate("myservice@v1", migrationFilesFS)
+err = db.Migrate(ctx, "myservice@v1", migrationFilesFS)
 
 // Use db.DB for standard sql.DB operations
 rows, err := db.Query("SELECT * FROM users WHERE tenant_id=?", tenantID)
@@ -69,8 +69,10 @@ Sequel performs incremental schema migration using numbered SQL files (`1.sql`, 
 var migrationFS embed.FS
 
 // Run migrations (safe to call from multiple replicas)
-err := db.Migrate("unique-sequence-name", migrationFS)
+err := db.Migrate(ctx, "unique-sequence-name", migrationFS)
 ```
+
+The context bounds the call, including the wait while another replica runs a migration. When it ends, the file being run is stopped and fails like any failed file, its lock is released so that another replica can take it at once, and `Migrate` returns an error that wraps the context's error. There are two exceptions: a file whose statements have all run is still marked complete, and one whose commit was already under way may still commit, so `Migrate` returns `nil` if that file was the last to run. Marking a file complete and releasing its lock are not stopped by the context, and can keep `Migrate` up to 15 seconds past its end. A stopped statement may still complete on the server after `Migrate` returns: on MySQL and MariaDB the driver only closes its connection, and on PostgreSQL and CockroachDB it asks the server to cancel the statement once it has stopped waiting for it.
 
 Example migration file with driver-specific syntax:
 

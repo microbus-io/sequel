@@ -188,7 +188,7 @@ func TestTelemetry_QuerySpans(t *testing.T) {
 
 	db := newSQLiteDB(t)
 	db.SetTracerProvider(tp)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 
 	var count int
 	assert.NoError(db.QueryRow("SELECT COUNT(id) FROM foo").Scan(&count))
@@ -237,7 +237,7 @@ func TestTelemetry_StatementLogsGatedByLevel(t *testing.T) {
 		t.Cleanup(func() { db.Close() })
 		db.SetTracerProvider(tp)
 		db.SetLogger(logger)
-		assert.NoError(db.Migrate(t.Name(), testdata.FS))
+		assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 
 		var count int
 		assert.NoError(db.QueryRow("SELECT COUNT(id) FROM foo").Scan(&count))
@@ -272,7 +272,7 @@ func TestTelemetry_Metrics(t *testing.T) {
 
 	db := newSQLiteDB(t)
 	db.SetMeterProvider(mp)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 
 	var count int
 	assert.NoError(db.QueryRow("SELECT COUNT(id) FROM foo").Scan(&count))
@@ -339,7 +339,7 @@ func TestTelemetry_RowScanErrorCaptured(t *testing.T) {
 
 	db := newSQLiteDB(t)
 	db.SetTracerProvider(tp)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 
 	// Query against a non-existent table: the error surfaces at Scan, and the Row shadow must end the
 	// span with an error status.
@@ -366,7 +366,7 @@ func TestTelemetry_TransactionLifecycleSpans(t *testing.T) {
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
 
 	db := newSQLiteDB(t)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 	// Traced from here, so that the spans are only those of the transactions below: a migration file of more than one
 	// statement runs in a transaction of its own
 	db.SetTracerProvider(tp)
@@ -418,6 +418,41 @@ func TestTelemetry_TransactionLifecycleSpans(t *testing.T) {
 	assert.Equal(1, counts["ROLLBACK"], "only the failed transaction rolls back")
 }
 
+// The migrate span nests under the caller's span, and the statements of the migration nest under it.
+func TestTelemetry_MigrateSpanNestsUnderTheCaller(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+
+	db := newSQLiteDB(t)
+	db.SetTracerProvider(tp)
+	ctx, caller := tp.Tracer("test").Start(t.Context(), "caller")
+	assert.NoError(db.Migrate(ctx, t.Name(), testdata.FS))
+	caller.End()
+
+	spans := tracetest.SpanStubsFromReadOnlySpans(sr.Ended())
+	nameOfSpanID := map[string]string{}
+	for _, s := range spans {
+		nameOfSpanID[s.SpanContext.SpanID().String()] = s.Name
+	}
+	migrate := "migrate " + t.Name()
+	found, statements := false, 0
+	for _, s := range spans {
+		switch {
+		case s.Name == migrate:
+			found = true
+			assert.Equal("caller", nameOfSpanID[s.Parent.SpanID().String()])
+		case strings.HasPrefix(s.Name, "CREATE"), strings.HasPrefix(s.Name, "INSERT"):
+			statements++
+			assert.Equal(migrate, nameOfSpanID[s.Parent.SpanID().String()], "%s", s.Name)
+		}
+	}
+	assert.True(found, "expected a %q span", migrate)
+	assert.True(statements > 0, "expected the migration's statements to be traced")
+}
+
 // A cancelled Transact reaches its deferred rollback after database/sql has already finalized the
 // transaction, so that rollback answers ErrTxDone without touching the database and must report nothing.
 // Otherwise every cancelled request stamps an error span for a failure that never happened.
@@ -430,7 +465,7 @@ func TestTelemetry_CancelledTransactEmitsNoRollbackError(t *testing.T) {
 
 	db := newSQLiteDB(t)
 	db.SetTracerProvider(tp)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 
 	// Racy by nature - database/sql finalizes from its own goroutine - so repeat enough to catch it.
 	for i := range 100 {
@@ -462,7 +497,7 @@ func TestTelemetry_NoSpanForFinalizedTransaction(t *testing.T) {
 
 	db := newSQLiteDB(t)
 	db.SetTracerProvider(tp)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 
 	tx, err := db.BeginTx(context.Background(), nil)
 	assert.NoError(err)
@@ -489,7 +524,7 @@ func TestTelemetry_DefaultsToGlobalProviders(t *testing.T) {
 	assert.NotNil(tl.tracer)
 	assert.NotNil(tl.meter)
 	assert.NotNil(tl.logger)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 
 	var count int
 	assert.NoError(db.QueryRow("SELECT COUNT(id) FROM foo").Scan(&count))

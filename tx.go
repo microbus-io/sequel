@@ -19,6 +19,7 @@ package sequel
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -79,6 +80,16 @@ func (tx *Tx) recordErr(err error) error {
 	return err
 }
 
+// endedContext returns ctx's error in place of driver.ErrBadConn once ctx has ended. pgx reports a statement whose
+// context ended before it was sent as driver.ErrBadConn. database/sql retries it outside a transaction and for a Stmt,
+// and the retry returns ctx's error, but passes it through from a Tx's own statement methods.
+func endedContext(ctx context.Context, err error) error {
+	if err != nil && ctx != nil && ctx.Err() != nil && errors.Is(err, driver.ErrBadConn) {
+		return errors.Trace(ctx.Err())
+	}
+	return err
+}
+
 // batchRefuses reports whether an open batch's results bar a statement that is not the batch's own.
 func (tx *Tx) batchRefuses() bool {
 	tx.mu.Lock()
@@ -127,7 +138,7 @@ func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.R
 		func(ctx context.Context, q string) (sql.Result, error) {
 			return tx.Tx.ExecContext(ctx, q, args...)
 		})
-	return res, tx.recordErr(err)
+	return res, tx.recordErr(endedContext(ctx, err))
 }
 
 // Query shadows sql.Tx.Query and conforms arg placeholders for the driver. It returns a [Rows], which
@@ -159,7 +170,7 @@ func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (*Row
 			return tx.Tx.QueryContext(ctx, q, args...)
 		})
 	if err != nil {
-		return nil, tx.recordErr(err)
+		return nil, tx.recordErr(endedContext(ctx, err))
 	}
 	return &Rows{Rows: rows, tx: tx}, nil
 }

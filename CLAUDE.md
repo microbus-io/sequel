@@ -645,6 +645,14 @@ All statement paths must participate, including prepared-statement executions an
   commit after (`TestTransact_CommitsOnErrNoRows`). An unpack failure must return a `shortErr` Row rather than
   execute an empty query: some drivers report that as `ErrNoRows`, bypassing recording
   (`TestTransact_QueryRowUnpackErrorIsNotErrNoRows`).
+- **A statement whose context ended before pgx sent it reports the context's error, not `driver.ErrBadConn`**
+  (`endedContext`). pgx returns `ErrBadConn` for it (`contextAlreadyDoneError` is safe to retry). `database/sql`
+  retries that outside a transaction and for a `Stmt`, and its retry checks the context first, but passes it through
+  from `Tx.ExecContext`, `Tx.QueryContext` and so a transaction's `Row`: `Transact` returned `driver: bad connection`
+  for a cancelled request, which `IsConnectionError` took for a lost link. The mapping comes after telemetry, which
+  records the driver's error, and before recording. A `Conn` maps it in `observe` instead, after marking itself lost,
+  since `database/sql` closes the `sql.Conn`. `TestTransact_AStatementCancelledBeforeItIsSentReportsTheContext`
+  (fixtures) cancels from a pgx query tracer.
 - `Stmt` executions use the same guard and recording, whether prepared through Tx or rebound with Tx.Stmt.
   DB-prepared statements read telemetry and latency live; Tx-bound statements use the transaction's snapshots.
   Operations on `db.DB.Conn`'s raw `sql.Conn` are outside this boundary.
@@ -850,13 +858,29 @@ runner from running it too, each the fix for a way it once did:
   migration, so with `SetMaxOpenConns(1)` a long statement held the only connection, the extension waited for it, and
   the lease lapsed while the first runner was still at work; a second runner took it and both ran the migration. The
   lease pool is a second `*sql.DB` on the same DSN, capped at one connection and closed when `Migrate` returns. It is
-  not opened with `Open`, so closing it releases no testing database, and it borrows the caller's telemetry. A private
-  in-memory SQLite database (no `cache=shared`) cannot be reached from another pool, and no other runner can reach it
-  either, so its lock is extended on the caller's pool. `TestMigrate_ExtendsItsLockWhileHoldingEveryConnection` fails
-  with a shared pool.
+  not opened with `Open`, so closing it releases no testing database, and it borrows the caller's telemetry. A new
+  pool on the same DSN does not always reach the caller's `sequel_migrations`: a SQLite database that only its own
+  connection can reach (in memory without `cache=shared`, or a temporary one) is a new, empty one from another pool,
+  and a caller's session can point elsewhere (a `search_path` set on a pool of one, a MySQL `USE`). So the first file
+  renews its lock through the new pool before it runs, which proves the pool reaches the runner's own lock row, and
+  through the caller's pool if that fails, which then keeps the lock as it did before the lease pool. Reading the DSN
+  was tried first and missed `file:` and a percent-encoded `:memory:`, and a check on SQLite alone missed the session's
+  schema; either way every mark failed on a missing table. The check is a renewal, not a read, because the new pool's
+  first connection sits between taking the lock and running the file, the one round trip there: a read that stalled
+  past the lease then fell back and ran a file another runner had taken and completed. A renewal requires the lock to
+  still name the runner, so a lapsed lease is kept only if no one took it, and the lease restarts when the run does.
+  The fallback brings back the pool-of-one wait for those callers only.
+  `TestMigrate_ExtendsItsLockWhileHoldingEveryConnection` fails with a shared pool,
+  `TestMigrate_APrivateSQLiteDatabaseKeepsItsLockOnTheCallersPool` with the DSN test,
+  `TestMigrate_KeepsItsLockInTheSessionsSchema` (fixtures) with the SQLite-only check, and
+  `TestMigrate_DoesNotRunALockTakenBeforeTheRun` with a read.
 - **Each extension must succeed before the lease it extends lapses.** It runs under a deadline of the last lease's
   start plus 15s, less a 2s margin, taken from before the statement that set it, so the local deadline is never later
-  than the server's. An extension that fails or misses the deadline cancels the run's context and waits for the
+  than the server's. Extensions are due 5s after the lease began, not 5s after the run started, and a run does not
+  start on a lease already due one: it is renewed first (`renewMigrationLease`). A renewal counts only if it comes
+  back before its own deadline, since on PostgreSQL `NOW()` is fixed when the statement starts, and a renewal that
+  waited out the lease on a row lock wrote a lease that had already lapsed; a second runner took it and both ran the
+  file. `TestMigrate_DoesNotRunOnALateRenewal` pins it. An extension that fails or misses the deadline cancels the run's context and waits for the
   goroutine before giving the lock up, unless the run's transaction has taken the lock over (below). Cancelling stops
   the statements after the one in flight; whether the in-flight one stops is the driver's and server's business
   (MySQL closes the connection, and the server may finish a DDL anyway). That in-flight statement is the one
@@ -870,7 +894,8 @@ runner from running it too, each the fix for a way it once did:
   SQLite have no `ADD COLUMN IF NOT EXISTS`. `TestMigrate_DoesNotCompleteALostLock` and
   `TestMigrate_AddsTheOwnerColumnToAnOldTable` pin it.
 
-`migrationLockRenewal` and `extendMigrationLock` are variables so that tests can make the renewal fail.
+`migrationLockRenewal`, `migrationLeaseMargin` and `extendMigrationLock` are variables so that tests can make the
+renewal fail or come late.
 
 **Statements are split at a `;` that ends a line, outside strings, quoted identifiers, block comments and
 dollar-quoted bodies** (`splitMigration`). Splitting the raw text on `;\n` broke a string holding a line-ending `;`
@@ -898,6 +923,40 @@ always has. `TestMigrate_AWaitingRunnerOutlastsATransaction` pins it.
 `01.sql`). They were indexed by number, so one overwrote the other, ran alone, and the number was recorded as done, so
 fixing the files later reran nothing. Duplicates at or below the watermark are not checked: that number is decided,
 and failing a deployed application's startup over it repairs nothing.
+
+**The caller's context bounds the call, except the lease and its release.** `Migrate` once began from
+`context.Background()` and its bookkeeping took no context, so a waiting runner polled for as long as another's
+migration ran, nothing the caller passed could stop either, and its span began a trace of its own. Now every statement
+and the poll take `ctx`, and `runCtx` derives from it, so a cancellation stops the statement in flight and on `pgx`,
+`mssql` and `sqlite` can land on the `COMMIT`; the mark is in that transaction, so the file ends applied and marked, or
+neither. A `COMMIT` that `database/sql` pre-empted by rolling back on the ended context returns `sql.ErrTxDone`, which
+`runMigrationInTx` reports as the context's error. Three parts deliberately outlive `ctx`:
+
+- **The lease is extended until the run returns** (`newMigrationRun(context.WithoutCancel(ctx))`). A cancelled
+  statement can take a moment to stop; a lease that lapsed meanwhile would let a second runner start the same file
+  under it.
+- **The mark of a file run outside a transaction** is made once its statements have run, under a lease's length of
+  its own. Its statements are done, and an unrecorded file runs again on the next `Migrate`: a one-statement
+  `CREATE TABLE` then failed on "already exists" on every start. It goes through the lease pool, whose connection is
+  idle once the run returns: on the caller's pool, an application holding every connection made the mark wait out its
+  timeout, and the file ran again. (Before `ctx`, the mark had no deadline at all.)
+- **The release runs after `ctx` ends, up to the lease's end** (`releaseMigrationLock`). Without it, every other
+  runner waits out a lock that no one holds; past the lease's end the lock has lapsed anyway. Every failure after the
+  lock may have been taken releases it: a failed run or mark, and a lock-taking `UPDATE` whose reply `ctx` cut off,
+  which may have committed. The release is conditional on the owner, so one for a lock never taken changes nothing.
+
+Reading the migration files is not checked against `ctx`. A `Migrate` that finds nothing left to run returns nil even
+if `ctx` ended meanwhile, since the database is migrated; otherwise the next statement fails on the ended `ctx`.
+
+A cancelled statement may still finish on the server after `Migrate` has returned and released the lock: the MySQL
+driver only closes the connection, and pgx's default context handler sets a deadline on the socket and sends the
+`CancelRequest` from a goroutine after the call has returned, so a statement near its end can beat it. That is the
+in-flight overlap above, which the caller can now cause as well as a failed extension. SQL Server's attention and
+SQLite's interrupt complete before the call returns. `TestMigrate_ContextEndsTheWaitForALock` and `TestMigrate_ContextStopsARunningMigration`
+(fixtures) pin the wait and the run, `TestMigrate_MarksAFileThatRanBeforeTheContextEnded` the mark, and
+`TestMigrate_ARollbackBeforeTheCommitReportsTheContext` the pre-empted `COMMIT`,
+`TestMigrate_MarksWhileTheApplicationHoldsThePool` the mark's pool, and `TestMigrate_ExtendsItsLockUntilAStoppedRunReturns`
+the lease outliving `ctx`.
 
 ## A migration file of several statements runs in one transaction (`runMigrationInTx`)
 
@@ -929,11 +988,12 @@ did the same. Now a file with two or more statements left after `-- DRIVER:` fil
 runner can take the lock until it ends, and by then the file is complete or rolled back. So from then on the lease is
 not extended, an extension under way is called off, and one that failed is not a lost lock. The run and the loop
 extending its lease race by compare-and-swap to move it on from `running`: the run to `holding` (`takeOver`), the loop
-to `abandoned` (`abandon`), and whichever loses defers. **Before the run ends, `runCtx` is cancelled only when the
+to `abandoned` (`abandon`), and whichever loses defers. **Before the run ends, sequel cancels `runCtx` only when the
 loop wins**, because all three drivers commit on the context the transaction began with (pgx's stdlib, modernc, and
-go-mssqldb's `transactionCtx`): cancelled during the `COMMIT`, it can be rolled back or its outcome left unknown. Once
-taken over, a run is bounded only by the engine: a statement waiting for another session's lock waits as long as that
-lock is held, as statements on the other engines always have.
+go-mssqldb's `transactionCtx`): cancelled during the `COMMIT`, it can be rolled back or its outcome left unknown. The
+caller's context still reaches it, since the caller asked for that. Once taken over, a run is bounded only by the
+engine and the caller's context: a statement waiting for another session's lock waits as long as that lock is held,
+as statements on the other engines always have.
 
 - **PostgreSQL and SQL Server take over at the mark, which comes last.** The mark's `UPDATE` locks the row, so
   another runner's lock-taking `UPDATE` blocks until the commit and then finds the file `completed`, or until a

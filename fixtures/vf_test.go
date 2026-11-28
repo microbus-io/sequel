@@ -314,7 +314,7 @@ func TestVF_RegexpTextSearch(t *testing.T) {
 	assert := testarossa.For(t)
 
 	db := newTestDB(t)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 
 	var count int
 	err := db.QueryRow("SELECT COUNT(*) FROM foo WHERE REGEXP_TEXT_SEARCH(? IN str)", "a").Scan(&count)
@@ -417,7 +417,7 @@ func TestVF_JSONField(t *testing.T) {
 	assert := testarossa.For(t)
 
 	db := newTestDB(t)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 	_, err := db.Exec("INSERT INTO jsonbag (id, doc) VALUES (1, ?)", jsonFieldDoc(t))
 	assert.NoError(err)
 
@@ -449,7 +449,7 @@ func TestVF_JSONFieldPredicate(t *testing.T) {
 	assert := testarossa.For(t)
 
 	db := newTestDB(t)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 	_, err := db.Exec("INSERT INTO jsonbag (id, doc) VALUES (1, ?)", jsonFieldDoc(t))
 	assert.NoError(err)
 
@@ -482,7 +482,7 @@ func TestVF_JSONFieldLongScalar(t *testing.T) {
 	assert := testarossa.For(t)
 
 	db := newTestDB(t)
-	assert.NoError(db.Migrate(t.Name(), testdata.FS))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), testdata.FS))
 	_, err := db.Exec("INSERT INTO jsonbag (id, doc) VALUES (1, ?)", jsonFieldDoc(t))
 	assert.NoError(err)
 

@@ -18,6 +18,7 @@ package sequel
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"net/url"
@@ -1360,9 +1361,9 @@ func TestMigrate_CreatesItsTableOnce(t *testing.T) {
 	db.SetTracerProvider(tp)
 	// A migration that creates nothing, so every CREATE span is the migrations table's.
 	fsys := fstest.MapFS{"1.sql": &fstest.MapFile{Data: []byte("SELECT 1")}}
-	assert.NoError(db.Migrate(t.Name()+"_a", fsys))
-	assert.NoError(db.Migrate(t.Name()+"_b", fsys))
-	assert.NoError(db.Migrate(t.Name()+"_a", fsys))
+	assert.NoError(db.Migrate(t.Context(), t.Name()+"_a", fsys))
+	assert.NoError(db.Migrate(t.Context(), t.Name()+"_b", fsys))
+	assert.NoError(db.Migrate(t.Context(), t.Name()+"_a", fsys))
 
 	creates := 0
 	var names []string
@@ -1376,7 +1377,8 @@ func TestMigrate_CreatesItsTableOnce(t *testing.T) {
 }
 
 // TestMigrate_AFreshMigrationTakesItsLockAtOnce pins that a migration's lock is taken on the first attempt when no
-// one holds it: each migration makes two UPDATEs, taking the lock and marking it complete. A new row's lock is held
+// one holds it: each migration makes two UPDATEs, taking the lock and marking it complete, and the first one more, which
+// renews the lock through the lease pool. A new row's lock is held
 // until the moment it was inserted, so a strict comparison fails the first attempt whenever it lands in the same
 // millisecond, and the attempt is repeated after a 20ms sleep.
 func TestMigrate_AFreshMigrationTakesItsLockAtOnce(t *testing.T) {
@@ -1393,7 +1395,7 @@ func TestMigrate_AFreshMigrationTakesItsLockAtOnce(t *testing.T) {
 	for i := 1; i <= files; i++ {
 		fsys[strconv.Itoa(i)+".sql"] = &fstest.MapFile{Data: []byte("SELECT 1")}
 	}
-	assert.NoError(db.Migrate(t.Name(), fsys))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fsys))
 
 	updates := 0
 	var names []string
@@ -1403,7 +1405,7 @@ func TestMigrate_AFreshMigrationTakesItsLockAtOnce(t *testing.T) {
 			updates++
 		}
 	}
-	assert.Equal(2*files, updates, "spans: %v", names)
+	assert.Equal(2*files+1, updates, "spans: %v", names)
 }
 
 // TestMigrate_AReopenedSingletonMakesItsTableAgain pins that a singleton closed by its last user and opened again
@@ -1418,13 +1420,13 @@ func TestMigrate_AReopenedSingletonMakesItsTableAgain(t *testing.T) {
 	fsys := fstest.MapFS{"1.sql": &fstest.MapFile{Data: []byte("SELECT 1")}}
 	db, err := OpenSingleton("sqlite", dsn)
 	assert.NoError(err)
-	assert.NoError(db.Migrate(t.Name(), fsys))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fsys))
 	assert.NoError(db.Close())
 
 	db, err = OpenSingleton("sqlite", dsn)
 	assert.NoError(err)
 	defer db.Close()
-	assert.NoError(db.Migrate(t.Name(), fsys))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fsys))
 }
 
 // TestMigrate_ADroppedTableIsMadeAgain pins that Migrate makes sequel_migrations again when it is dropped under an
@@ -1435,10 +1437,10 @@ func TestMigrate_ADroppedTableIsMadeAgain(t *testing.T) {
 
 	db := newSQLiteDB(t)
 	fsys := fstest.MapFS{"1.sql": &fstest.MapFile{Data: []byte("SELECT 1")}}
-	assert.NoError(db.Migrate(t.Name()+"_a", fsys))
+	assert.NoError(db.Migrate(t.Context(), t.Name()+"_a", fsys))
 	_, err := db.Exec("DROP TABLE sequel_migrations")
 	assert.NoError(err)
-	assert.NoError(db.Migrate(t.Name()+"_b", fsys))
+	assert.NoError(db.Migrate(t.Context(), t.Name()+"_b", fsys))
 	var n int
 	assert.NoError(db.QueryRow("SELECT COUNT(*) FROM sequel_migrations").Scan(&n))
 	assert.Equal(1, n)
@@ -1468,7 +1470,7 @@ func TestMigrate_StopsWhenItsLockCannotBeExtended(t *testing.T) {
 	fs := fstest.MapFS{"1.slow.sql": {Data: []byte(slow + ";\n")}}
 	before := runtime.NumGoroutine()
 	start := time.Now()
-	err = db.Migrate(t.Name(), fs)
+	err = db.Migrate(t.Context(), t.Name(), fs)
 	assert.Error(err)
 	assert.True(time.Since(start) < 10*time.Second, "the slow statement was not cancelled")
 	// The run was waited for: no goroutine is left executing the migration
@@ -1517,7 +1519,7 @@ func TestMigrate_ATransactionHoldsItsOwnLock(t *testing.T) {
 		fs := fstest.MapFS{"1.slow.sql": {Data: []byte(
 			"SELECT sequel_test_sleep(500);\nCREATE TABLE held_lock (id INT);\n")}}
 		attempts.Store(0)
-		assert.NoError(db.Migrate(t.Name(), fs), "%s", dsn)
+		assert.NoError(db.Migrate(t.Context(), t.Name(), fs), "%s", dsn)
 		var n int
 		assert.NoError(db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='held_lock'").Scan(&n))
 		assert.Equal(1, n, "%s", dsn)
@@ -1548,7 +1550,7 @@ func TestMigrate_ATakeoverOutlastsAnExtensionUnderWay(t *testing.T) {
 	for i := range 10 {
 		fs := fstest.MapFS{"1.pair.sql": {Data: []byte(
 			"SELECT sequel_test_sleep(100);\nCREATE TABLE under_way_" + strconv.Itoa(i) + " (id INT);\n")}}
-		assert.NoError(db.Migrate(t.Name()+strconv.Itoa(i), fs))
+		assert.NoError(db.Migrate(t.Context(), t.Name()+strconv.Itoa(i), fs))
 	}
 	// When the takeover comes first, the loop may see it before it starts an extension
 	assert.True(underWay.Load() > 0, "no extension was under way at a takeover")
@@ -1820,7 +1822,7 @@ func TestMigrate_DriverDirective(t *testing.T) {
 	fs := fstest.MapFS{"1.directives.sql": {Data: []byte(
 		"CREATE TABLE directives (v TEXT);\nINSERT INTO directives VALUES ('-- DRIVER: mysql');\n" +
 			"INSERT INTO directives VALUES ('first;\nsecond');\n")}}
-	assert.NoError(db.Migrate(t.Name(), fs))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fs))
 	var n int
 	assert.NoError(db.QueryRow("SELECT COUNT(*) FROM directives").Scan(&n))
 	assert.Equal(2, n)
@@ -1888,17 +1890,17 @@ func TestMigrate_AWaitingRunnerBacksOff(t *testing.T) {
 		sr := tracetest.NewSpanRecorder()
 		second.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr)))
 		// Makes the migrations table, so that the second runner starts by waiting
-		assert.NoError(first.Migrate(t.Name(), fstest.MapFS{}))
+		assert.NoError(first.Migrate(t.Context(), t.Name(), fstest.MapFS{}))
 
 		fs := fstest.MapFS{"1.sleep.sql": {Data: []byte("SELECT sequel_test_sleep(" + strconv.Itoa(c.ms) + ")")}}
 		var firstDone time.Time
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			assert.NoError(first.Migrate(t.Name(), fs))
+			assert.NoError(first.Migrate(t.Context(), t.Name(), fs))
 			firstDone = time.Now()
 		})
 		time.Sleep(20 * time.Millisecond)
-		assert.NoError(second.Migrate(t.Name(), fs))
+		assert.NoError(second.Migrate(t.Context(), t.Name(), fs))
 		secondDone := time.Now()
 		wg.Wait()
 
@@ -1934,19 +1936,267 @@ func TestMigrate_AWaitingRunnerOutlastsATransaction(t *testing.T) {
 	}
 	defer second.Close()
 	// Makes the migrations table, so that the second runner starts by waiting
-	assert.NoError(first.Migrate(t.Name(), fstest.MapFS{}))
+	assert.NoError(first.Migrate(t.Context(), t.Name(), fstest.MapFS{}))
 
 	fs := fstest.MapFS{"1.slow.sql": {Data: []byte("CREATE TABLE outlasted (id INT);\nSELECT sequel_test_sleep(1500);\n")}}
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		assert.NoError(first.Migrate(t.Name(), fs))
+		assert.NoError(first.Migrate(t.Context(), t.Name(), fs))
 	})
 	time.Sleep(100 * time.Millisecond)
-	assert.NoError(second.Migrate(t.Name(), fs))
+	assert.NoError(second.Migrate(t.Context(), t.Name(), fs))
 	wg.Wait()
 	var n int
 	assert.NoError(second.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='outlasted'").Scan(&n))
 	assert.Equal(1, n)
+}
+
+// A runner waiting for a migration that another runner holds stops waiting when its context ends, rather than
+// polling until the other runner completes the migration or its lease lapses. ctx ends once the poll has backed off to
+// its longest wait, which a sleep blind to ctx would finish first, most of a second late.
+func TestMigrate_ContextEndsTheWaitForALock(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	db := newSQLiteDB(t)
+	seq := t.Name()
+	// Makes the migrations table, and has another runner hold the lock of migration 1 for a minute
+	assert.NoError(db.Migrate(t.Context(), seq, fstest.MapFS{}))
+	_, err := db.Exec(`INSERT INTO sequel_migrations (seq_name, seq_num, locked_before, locked_by)
+		VALUES (?, 1, DATE_ADD_MILLIS(NOW_UTC(), 60000), 'another')`, seq)
+	assert.NoError(err)
+
+	fs := fstest.MapFS{"1.held.sql": {Data: []byte("CREATE TABLE held_elsewhere (id INT)")}}
+	for _, ending := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(ending.Error(), func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+
+			const after = 2500 * time.Millisecond
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if ending == context.Canceled {
+				ctx, cancel = context.WithCancel(t.Context())
+				time.AfterFunc(after, cancel)
+			} else {
+				ctx, cancel = context.WithTimeout(t.Context(), after)
+			}
+			defer cancel()
+			end := time.Now().Add(after)
+			err := db.Migrate(ctx, seq, fs)
+			if assert.Error(err) {
+				assert.True(errors.Is(err, ending), "%v", err)
+			}
+			assert.True(time.Since(end) < 300*time.Millisecond, "returned %v after the context ended", time.Since(end))
+			var n int
+			assert.NoError(db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='held_elsewhere'").Scan(&n))
+			assert.Equal(0, n)
+		})
+	}
+}
+
+// onSpanEnd is a span processor that calls fn as each span ends, on the goroutine that ends it, which a test uses to
+// end a context at an exact point of a migration.
+type onSpanEnd func(sdktrace.ReadOnlySpan)
+
+func (fn onSpanEnd) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (fn onSpanEnd) OnEnd(s sdktrace.ReadOnlySpan)                   { fn(s) }
+func (fn onSpanEnd) Shutdown(context.Context) error                  { return nil }
+func (fn onSpanEnd) ForceFlush(context.Context) error                { return nil }
+
+// A file whose statements ran outside a transaction is marked complete although ctx ended before the mark: the next
+// Migrate would otherwise run them again, and a CREATE TABLE would then fail on every start. ctx ends here as the
+// file's statement completes.
+func TestMigrate_MarksAFileThatRanBeforeTheContextEnded(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	db := newSQLiteDB(t)
+	// Makes the migrations table, so that the only CREATE is the file's
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fstest.MapFS{}))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(onSpanEnd(func(s sdktrace.ReadOnlySpan) {
+		if strings.HasPrefix(s.Name(), "CREATE") {
+			cancel()
+		}
+	}))))
+	fs := fstest.MapFS{"1.create.sql": {Data: []byte("CREATE TABLE ran_before_the_end (id INT)")}}
+	assert.NoError(db.Migrate(ctx, t.Name(), fs))
+	assert.Error(ctx.Err(), "the context did not end")
+	var completed int
+	assert.NoError(db.QueryRow("SELECT completed FROM sequel_migrations WHERE seq_name=?", t.Name()).Scan(&completed))
+	assert.Equal(1, completed)
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fs))
+}
+
+// A migration whose context ends keeps extending its lock until its run returns, so that the lease does not lapse
+// under a statement still in flight: here one that runs to its end whatever the context, as a server can finish a
+// statement whose connection was closed. ctx ends at the first extension. Not parallel: it replaces package-level
+// hooks.
+func TestMigrate_ExtendsItsLockUntilAStoppedRunReturns(t *testing.T) {
+	assert := testarossa.For(t)
+
+	renewal, extend := migrationLockRenewal, extendMigrationLock
+	defer func() { migrationLockRenewal, extendMigrationLock = renewal, extend }()
+	migrationLockRenewal = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var afterEnd atomic.Int32
+	extendMigrationLock = func(extendCtx context.Context, db *DB, sequenceName string, seqNum int, owner string) error {
+		if ctx.Err() != nil {
+			afterEnd.Add(1)
+		}
+		cancel()
+		return extend(extendCtx, db, sequenceName, seqNum, owner)
+	}
+
+	db := newSQLiteDB(t)
+	err := db.Migrate(ctx, t.Name(), fstest.MapFS{"1.sleep.sql": {Data: []byte("SELECT sequel_test_sleep(300)")}})
+	if assert.Error(err) {
+		assert.True(errors.Is(err, context.Canceled), "%v", err)
+	}
+	assert.True(afterEnd.Load() > 0, "the lock was not extended after the context ended")
+}
+
+// A runner whose lock is taken by another before its migration starts does not run it. The lease pool's first
+// connection comes between taking the lock and running the file, and may take longer than the lease, so the lock is
+// renewed through it before any of the file runs, which requires the lock to still name the runner. Here another
+// runner takes the lock, and completes the migration, as soon as this one has it.
+func TestMigrate_DoesNotRunALockTakenBeforeTheRun(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	db := newSQLiteDB(t)
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fstest.MapFS{}))
+	var taken atomic.Bool
+	db.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(onSpanEnd(func(s sdktrace.ReadOnlySpan) {
+		if strings.HasPrefix(s.Name(), "UPDATE") && taken.CompareAndSwap(false, true) {
+			_, err := db.DB.Exec("UPDATE sequel_migrations SET locked_by='another', completed=1 WHERE seq_name=?", t.Name())
+			assert.NoError(err)
+		}
+	}))))
+	err := db.Migrate(t.Context(), t.Name(), fstest.MapFS{"1.once.sql": {Data: []byte("CREATE TABLE ran_once (id INT)")}})
+	if assert.Error(err) {
+		assert.True(errors.Is(err, errMigrationLockLost), "%v", err)
+	}
+	var n int
+	assert.NoError(db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='ran_once'").Scan(&n))
+	assert.Equal(0, n, "the migration ran without its lock")
+}
+
+// A renewal before the run that comes back too late for the lease's first extension does not start the run. A
+// statement that waits on a row lock may write a lease that has already lapsed, since PostgreSQL fixes NOW() when the
+// statement starts, and another runner could then take it while this one ran the file. Here every renewal comes back
+// after its lease's deadline, which the margin brings down to 200ms. Not parallel: it replaces package-level hooks.
+func TestMigrate_DoesNotRunOnALateRenewal(t *testing.T) {
+	assert := testarossa.For(t)
+
+	margin := migrationLeaseMargin
+	defer func() { migrationLeaseMargin = margin }()
+	migrationLeaseMargin = migrationLease - 200*time.Millisecond
+
+	db := newSQLiteDB(t)
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fstest.MapFS{}))
+	var updates atomic.Int32
+	db.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(onSpanEnd(func(s sdktrace.ReadOnlySpan) {
+		// Every UPDATE after the one that takes the lock
+		if strings.HasPrefix(s.Name(), "UPDATE") && updates.Add(1) > 1 {
+			time.Sleep(300 * time.Millisecond)
+		}
+	}))))
+	err := db.Migrate(t.Context(), t.Name(), fstest.MapFS{"1.late.sql": {Data: []byte("CREATE TABLE ran_late (id INT)")}})
+	assert.Error(err)
+	var n int
+	assert.NoError(db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='ran_late'").Scan(&n))
+	assert.Equal(0, n, "the migration ran on a lease renewed too late")
+}
+
+// On a SQLite database that only its own connection can reach, the lock is extended and the file marked complete on
+// the caller's pool, whatever the spelling of the DSN: a string test once missed file: and a percent-encoded :memory:,
+// so the lease pool opened an empty database of its own, and every mark failed on "no such table". The file runs long
+// enough for its lock to be extended. Not parallel: it replaces package-level hooks.
+func TestMigrate_APrivateSQLiteDatabaseKeepsItsLockOnTheCallersPool(t *testing.T) {
+	assert := testarossa.For(t)
+
+	renewal := migrationLockRenewal
+	defer func() { migrationLockRenewal = renewal }()
+	migrationLockRenewal = 20 * time.Millisecond
+
+	for _, dsn := range []string{":memory:", "file::memory:", "file:%3Amemory%3A", "file:", "file:private?mode=memory"} {
+		db, err := Open("sqlite", dsn)
+		if !assert.NoError(err, "%s", dsn) {
+			continue
+		}
+		db.SetMaxOpenConns(1)
+		fs := fstest.MapFS{"1.private.sql": {Data: []byte("SELECT sequel_test_sleep(100)")}}
+		assert.NoError(db.Migrate(t.Context(), t.Name(), fs), "%s", dsn)
+		var completed int
+		assert.NoError(db.QueryRow("SELECT completed FROM sequel_migrations WHERE seq_name=?", t.Name()).Scan(&completed), "%s", dsn)
+		assert.Equal(1, completed, "%s", dsn)
+		db.Close()
+	}
+}
+
+// The mark of a file that ran outside a transaction is made on the lease pool, so that it does not wait for the
+// caller's connections: here the application takes the only one as the file's statement completes, and holds it
+// until Migrate returns. On the caller's pool, the mark waited out its own timeout and failed, and the next Migrate
+// ran the file again.
+func TestMigrate_MarksWhileTheApplicationHoldsThePool(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	db := newSQLiteDB(t)
+	db.SetMaxOpenConns(1)
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fstest.MapFS{}))
+	held := make(chan *sql.Conn, 1)
+	db.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(onSpanEnd(func(s sdktrace.ReadOnlySpan) {
+		if strings.HasPrefix(s.Name(), "CREATE") {
+			conn, err := db.DB.Conn(context.Background())
+			assert.NoError(err)
+			held <- conn
+		}
+	}))))
+	fs := fstest.MapFS{"1.create.sql": {Data: []byte("CREATE TABLE marked_aside (id INT)")}}
+	start := time.Now()
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fs))
+	assert.True(time.Since(start) < 5*time.Second, "the mark waited %v", time.Since(start))
+	(<-held).Close()
+	db.SetTracerProvider(nil)
+	var completed int
+	assert.NoError(db.QueryRow("SELECT completed FROM sequel_migrations WHERE seq_name=?", t.Name()).Scan(&completed))
+	assert.Equal(1, completed)
+}
+
+// A file's transaction that database/sql rolled back as ctx ended, just before the commit, fails with ctx's error
+// rather than sql.ErrTxDone. ctx ends here as the mark completes, and the rollback is given time to win.
+func TestMigrate_ARollbackBeforeTheCommitReportsTheContext(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	db := newSQLiteDB(t)
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fstest.MapFS{}))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var updates atomic.Int32
+	db.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(onSpanEnd(func(s sdktrace.ReadOnlySpan) {
+		// Taking the lock, renewing it through the lease pool, the renewal that begins the transaction on SQLite, and
+		// the mark
+		if strings.HasPrefix(s.Name(), "UPDATE") && updates.Add(1) == 4 {
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+		}
+	}))))
+	fs := fstest.MapFS{"1.pair.sql": {Data: []byte("CREATE TABLE rolled_back_a (id INT);\nCREATE TABLE rolled_back_b (id INT);\n")}}
+	err := db.Migrate(ctx, t.Name(), fs)
+	if assert.Error(err) {
+		assert.True(errors.Is(err, context.Canceled), "%v", err)
+	}
+	var n int
+	assert.NoError(db.QueryRow("SELECT COUNT(*) FROM sequel_migrations WHERE seq_name=? AND completed=1", t.Name()).Scan(&n))
+	assert.Equal(0, n)
+	assert.NoError(db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'rolled_back_%'").Scan(&n))
+	assert.Equal(0, n)
 }
 
 // A migration extends its lock on a pool of its own, so that a long statement holding the caller's only connection
@@ -1972,7 +2222,7 @@ func TestMigrate_ExtendsItsLockWhileHoldingEveryConnection(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	fs := fstest.MapFS{"1.slow.sql": {Data: []byte("SELECT sequel_test_sleep(300);\n")}}
 	start = time.Now()
-	assert.NoError(db.Migrate(t.Name(), fs))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fs))
 	assert.True(extended.Load() > 0, "the lock was not extended while the statement ran")
 }
 
@@ -2001,7 +2251,7 @@ func TestMigrate_DoesNotCompleteALostLock(t *testing.T) {
 
 	db := newSQLiteDB(t)
 	fs := fstest.MapFS{"1.slow.sql": {Data: []byte("SELECT sequel_test_sleep(300);\n")}}
-	err := db.Migrate(t.Name(), fs)
+	err := db.Migrate(t.Context(), t.Name(), fs)
 	if assert.Error(err) {
 		assert.True(errors.Is(err, errMigrationLockLost), "%v", err)
 	}
@@ -2037,7 +2287,7 @@ func TestMigrate_AddsTheOwnerColumnToAnOldTable(t *testing.T) {
 		"1.done.sql": {Data: []byte("CREATE TABLE never_runs (id INT)")},
 		"2.new.sql":  {Data: []byte("CREATE TABLE owner_col (id INT)")},
 	}
-	assert.NoError(db.Migrate(t.Name(), fs))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fs))
 	var n int
 	assert.NoError(db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('never_runs', 'owner_col')").Scan(&n))
 	assert.Equal(1, n)
@@ -2109,7 +2359,7 @@ func TestMigrate_DuplicateSequenceNumbersFail(t *testing.T) {
 
 	db := newSQLiteDB(t)
 	for _, names := range [][2]string{{"1.first.sql", "1.second.sql"}, {"2.sql", "02.sql"}} {
-		err := db.Migrate(t.Name()+names[0], fstest.MapFS{
+		err := db.Migrate(t.Context(), t.Name()+names[0], fstest.MapFS{
 			names[0]: {Data: []byte("CREATE TABLE dup_a (id INT)")},
 			names[1]: {Data: []byte("CREATE TABLE dup_b (id INT)")},
 		})
@@ -2122,8 +2372,8 @@ func TestMigrate_DuplicateSequenceNumbersFail(t *testing.T) {
 		assert.Equal(0, n)
 	}
 
-	assert.NoError(db.Migrate(t.Name(), fstest.MapFS{"1.a.sql": {Data: []byte("CREATE TABLE dup_c (id INT)")}}))
-	assert.NoError(db.Migrate(t.Name(), fstest.MapFS{
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fstest.MapFS{"1.a.sql": {Data: []byte("CREATE TABLE dup_c (id INT)")}}))
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fstest.MapFS{
 		"1.a.sql": {Data: []byte("CREATE TABLE dup_c (id INT)")},
 		"1.b.sql": {Data: []byte("CREATE TABLE dup_d (id INT)")},
 	}))

@@ -189,7 +189,7 @@ func (c *Conn) QueryRowContext(ctx context.Context, query string, args ...any) *
 		func(ctx context.Context, q string) *sql.Row {
 			return c.conn.QueryRowContext(ctx, q, args...)
 		})
-	row.conn, row.connCtx = c, ctx
+	row.conn = c
 	return row
 }
 

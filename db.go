@@ -1930,7 +1930,7 @@ func (db *DB) adjustConnectionLimits() {
 }
 
 // createMigrationsTable creates the sequel_migrations table if it does not exist.
-func (db *DB) createMigrationsTable() error {
+func (db *DB) createMigrationsTable(ctx context.Context) error {
 	stmt := ""
 	switch db.driverName {
 	case "mysql", "mariadb":
@@ -1982,12 +1982,12 @@ func (db *DB) createMigrationsTable() error {
 	default:
 		return errors.New("unsupported driver name: %s", db.driverName)
 	}
-	_, err := db.Exec(stmt)
+	_, err := db.ExecContext(ctx, stmt)
 	if err != nil {
 		// Concurrent first runs race this CREATE: the existence check precedes the catalog insert, so a loser
 		// fails on a duplicate although the table now exists. Proceed if it does.
 		var n int
-		if db.QueryRow(`SELECT COUNT(*) FROM sequel_migrations WHERE 1=0`).Scan(&n) != nil {
+		if db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sequel_migrations WHERE 1=0`).Scan(&n) != nil {
 			return errors.Trace(err)
 		}
 	}
@@ -1995,7 +1995,7 @@ func (db *DB) createMigrationsTable() error {
 	// make the table, so a failure is taken as the column being there if it now is
 	const hasOwner = `SELECT COUNT(locked_by) FROM sequel_migrations WHERE 1=0`
 	var n int
-	if db.QueryRow(hasOwner).Scan(&n) == nil {
+	if db.QueryRowContext(ctx, hasOwner).Scan(&n) == nil {
 		return nil
 	}
 	switch db.driverName {
@@ -2006,8 +2006,8 @@ func (db *DB) createMigrationsTable() error {
 	case "sqlite":
 		stmt = `ALTER TABLE sequel_migrations ADD COLUMN locked_by TEXT`
 	}
-	_, err = db.Exec(stmt)
-	if err != nil && db.QueryRow(hasOwner).Scan(&n) != nil {
+	_, err = db.ExecContext(ctx, stmt)
+	if err != nil && db.QueryRowContext(ctx, hasOwner).Scan(&n) != nil {
 		return errors.Trace(err)
 	}
 	return nil
@@ -2025,8 +2025,17 @@ func (db *DB) createMigrationsTable() error {
 // MySQL, MariaDB and CockroachDB, runs a
 // statement at a time and is marked complete after the last, so a file that fails there leaves the statements before
 // the failure applied, and the next Migrate runs it again from its first statement.
-func (db *DB) Migrate(sequenceName string, fileSys fs.FS) (err error) {
-	ctx, finishMigrate := db.telemetry.Load().beginMigrate(context.Background(), db.driverName, sequenceName)
+//
+// ctx bounds the call, including the wait for a migration that another runner is running. When ctx ends, the file
+// being run is stopped and fails as any failed file does, its lock is given up, and Migrate returns an error that
+// wraps ctx's. Two exceptions: a file whose statements have all run is still marked complete, and one whose commit is
+// already under way may still commit, so Migrate returns nil if that file was the last to run. Marking a file complete
+// and giving up its lock are not stopped by ctx, and can keep Migrate up to 15 seconds past its end. A stopped
+// statement may still complete on the server after Migrate returns: on MySQL and MariaDB the driver only closes its
+// connection, and on PostgreSQL and CockroachDB it asks the server to cancel the statement once it has stopped
+// waiting for it.
+func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (err error) {
+	ctx, finishMigrate := db.telemetry.Load().beginMigrate(ctx, db.driverName, sequenceName)
 	defer func() { finishMigrate(err) }()
 
 	// Query for the high watermark
@@ -2042,18 +2051,19 @@ func (db *DB) Migrate(sequenceName string, fileSys fs.FS) (err error) {
 	}
 	// The migrations table is made once per DB. The table can still go away under an open DB - the database
 	// recreated (an in-memory SQLite, a testing database), or the table dropped - so a read that fails after the
-	// table was taken as made makes it again and reads once more.
+	// table was taken as made makes it again and reads once more. One that fails because ctx ended says nothing of
+	// the table.
 	assumed := db.migrationsTableReady.Load()
 	for {
 		if !db.migrationsTableReady.Load() {
-			err = db.createMigrationsTable()
+			err = db.createMigrationsTable(ctx)
 			if err != nil {
 				return errors.Trace(err)
 			}
 			db.migrationsTableReady.Store(true)
 		}
-		err = db.QueryRow(stmt, sequenceName).Scan(&nullableWatermark)
-		if err == nil || !assumed {
+		err = db.QueryRowContext(ctx, stmt, sequenceName).Scan(&nullableWatermark)
+		if err == nil || !assumed || ctx.Err() != nil {
 			break
 		}
 		assumed = false
@@ -2117,7 +2127,7 @@ func (db *DB) Migrate(sequenceName string, fileSys fs.FS) (err error) {
 	for len(sequenceNumbersToRun) > 0 {
 		seqNum := sequenceNumbersToRun[0]
 
-		completed, taken, leasedAt, err := db.takeMigrationLock(sequenceName, seqNum, owner)
+		completed, taken, leasedAt, err := db.takeMigrationLock(ctx, sequenceName, seqNum, owner)
 		if err != nil && !IsLockContentionError(err) {
 			return errors.Trace(err)
 		}
@@ -2129,7 +2139,11 @@ func (db *DB) Migrate(sequenceName string, fileSys fs.FS) (err error) {
 		if !taken {
 			// Another runner holds the lock, or is in the way of taking it, as a SQLite migration's transaction is in
 			// the way of every write: poll until it completes the migration or its lease lapses
-			time.Sleep(poll + rand.N(poll/4))
+			select {
+			case <-ctx.Done():
+				return errors.New("unable to take the lock of migration %s", fileNames[seqNum], ctx.Err())
+			case <-time.After(poll + rand.N(poll/4)):
+			}
 			poll = min(2*poll, migrationPollMax)
 			continue
 		}
@@ -2138,18 +2152,23 @@ func (db *DB) Migrate(sequenceName string, fileSys fs.FS) (err error) {
 		// Obtained lock, execute migration in a goroutine
 		db.telemetry.Load().logMigrationAttempt(ctx, db.driverName, sequenceName, fileNames[seqNum])
 		if lease == nil {
-			lease, err = db.openLeasePool()
-			if err != nil {
-				_, _ = db.releaseMigrationLock(sequenceName, seqNum, owner)
-				return errors.Trace(err)
-			}
+			lease, leasedAt, err = db.openLeasePool(ctx, sequenceName, seqNum, owner)
+		} else if time.Since(leasedAt) >= migrationLockRenewal {
+			// The lease is already due its first extension, which may come too late to keep it: the run starts on a
+			// new one
+			leasedAt, err = renewMigrationLease(ctx, lease, sequenceName, seqNum, owner)
+		}
+		if err != nil {
+			db.releaseMigrationLock(ctx, sequenceName, seqNum, owner, leasedAt)
+			return errors.New("unable to take the lock of migration %s", fileNames[seqNum], err)
 		}
 		statements := migrationStatements(db.driverName, migrations[seqNum])
 		inTx := migrationInTransaction(db.driverName, len(statements))
 
-		// Buffered, so the goroutine never blocks on a receiver that has gone; cancelled if the lock is lost
+		// Buffered, so the goroutine never blocks on a receiver that has gone; cancelled if the lock is lost. The lease
+		// is extended until the run returns, ctx ended or not, so that it does not lapse under a statement in flight
 		runCtx, cancelRun := context.WithCancel(ctx)
-		run := newMigrationRun(ctx)
+		run := newMigrationRun(context.WithoutCancel(ctx))
 		done := make(chan error, 1)
 		go func() {
 			if inTx {
@@ -2171,7 +2190,7 @@ func (db *DB) Migrate(sequenceName string, fileSys fs.FS) (err error) {
 			case <-run.holding.Done():
 				err = <-done
 				exit = true
-			case <-time.After(migrationLockRenewal):
+			case <-time.After(time.Until(leasedAt.Add(migrationLockRenewal))):
 				extendCtx, cancelExtend := context.WithDeadline(run.holding, leasedAt.Add(migrationLease-migrationLeaseMargin))
 				extendedAt := time.Now()
 				extendErr := extendMigrationLock(extendCtx, lease, sequenceName, seqNum, owner)
@@ -2201,16 +2220,21 @@ func (db *DB) Migrate(sequenceName string, fileSys fs.FS) (err error) {
 		db.telemetry.Load().recordMigration(ctx, db.driverName, sequenceName, err)
 
 		if err != nil {
-			_, _ = db.releaseMigrationLock(sequenceName, seqNum, owner)
+			db.releaseMigrationLock(ctx, sequenceName, seqNum, owner, leasedAt)
 			return errors.New("error running migration %s", fileNames[seqNum], err)
 		}
 
 		if !inTx {
-			// Mark as complete, only while the lock is still this runner's
+			// Mark as complete, only while the lock is still this runner's. The statements ran, so the mark is made
+			// after ctx has ended too, or the next Migrate would run them again, and on the lease pool, so that its
+			// timeout is not spent waiting for the caller's connections
+			markCtx, cancelMark := context.WithTimeout(context.WithoutCancel(ctx), migrationLease)
 			err = retryContention(func() error {
-				return markMigrationComplete(ctx, db, sequenceName, seqNum, owner)
+				return markMigrationComplete(markCtx, lease, sequenceName, seqNum, owner)
 			})
+			cancelMark()
 			if err != nil {
+				db.releaseMigrationLock(ctx, sequenceName, seqNum, owner, leasedAt)
 				return errors.New("unable to mark migration %s as complete", fileNames[seqNum], err)
 			}
 		}
@@ -2222,7 +2246,7 @@ func (db *DB) Migrate(sequenceName string, fileSys fs.FS) (err error) {
 // takeMigrationLock registers migration seqNum, and unless it is already complete, tries once to take its lock for
 // owner. It reports whether the migration is complete, and whether the lock was taken and the moment its lease began.
 // Neither means another runner holds the lock.
-func (db *DB) takeMigrationLock(sequenceName string, seqNum int, owner string) (completed bool, taken bool, leasedAt time.Time, err error) {
+func (db *DB) takeMigrationLock(ctx context.Context, sequenceName string, seqNum int, owner string) (completed bool, taken bool, leasedAt time.Time, err error) {
 	// Insert new migrations into the database first
 	// Ignore duplicate key violations
 	var stmt string
@@ -2247,14 +2271,14 @@ func (db *DB) takeMigrationLock(sequenceName string, seqNum int, owner string) (
 	if db.driverName == "mssql" {
 		args = append(args, sequenceName, seqNum)
 	}
-	_, err = db.execRetryingContention(stmt, args...)
+	_, err = db.execRetryingContention(ctx, stmt, args...)
 	if err != nil && !isDuplicateKeyError(db.driverName, err) {
 		return false, false, time.Time{}, err
 	}
 
 	// See if completed by another process
 	err = retryContention(func() error {
-		return db.QueryRow(`SELECT completed FROM sequel_migrations WHERE seq_name=? AND seq_num=?`, sequenceName, seqNum).
+		return db.QueryRowContext(ctx, `SELECT completed FROM sequel_migrations WHERE seq_name=? AND seq_num=?`, sequenceName, seqNum).
 			Scan(&completed)
 	})
 	if err != nil || completed {
@@ -2273,8 +2297,12 @@ func (db *DB) takeMigrationLock(sequenceName string, seqNum int, owner string) (
 	}
 	// The lease runs from before the statement, so the deadline kept here is never later than the server's
 	leasedAt = time.Now()
-	res, err := db.execRetryingContention(stmt, owner, sequenceName, seqNum)
+	res, err := db.execRetryingContention(ctx, stmt, owner, sequenceName, seqNum)
 	if err != nil {
+		if ctx.Err() != nil {
+			// The update may have taken the lock before ctx ended and its reply was lost
+			db.releaseMigrationLock(ctx, sequenceName, seqNum, owner, leasedAt)
+		}
 		return false, false, time.Time{}, err
 	}
 	affected, err := res.RowsAffected()
@@ -2378,6 +2406,10 @@ func (db *DB) runMigrationInTx(ctx context.Context, run *migrationRun, statement
 		if !committed {
 			_ = tx.Rollback()
 		}
+		// A commit that database/sql pre-empted by rolling back as ctx ended reports the transaction done
+		if ctx.Err() != nil && errors.Is(err, sql.ErrTxDone) {
+			err = ctx.Err()
+		}
 	}()
 	if db.driverName == "sqlite" {
 		// The first statement of the transaction holds no lock when it fails, so it can be repeated
@@ -2434,11 +2466,12 @@ func isDuplicateKeyError(driverName string, err error) bool {
 }
 
 // migrationLease is how long a migration lock lasts unless extended, as set by the statements that take and extend
-// it, and migrationLeaseMargin how long before it lapses an extension must have succeeded.
-const (
-	migrationLease       = 15 * time.Second
-	migrationLeaseMargin = 2 * time.Second
-)
+// it.
+const migrationLease = 15 * time.Second
+
+// migrationLeaseMargin is how long before a lease lapses a renewal or an extension of it must have succeeded. A
+// variable, so that a test can make a renewal late.
+var migrationLeaseMargin = 2 * time.Second
 
 // migrationLockRenewal is how often a running migration extends its lock.
 var migrationLockRenewal = 5 * time.Second
@@ -2454,19 +2487,17 @@ func newMigrationOwner() string {
 	return hex.EncodeToString(b)
 }
 
-// openLeasePool opens the pool that extends a running migration's lock. It is apart from the caller's pool, which
-// the migration may be holding every connection of - a pool of one, say - so that an extension never waits for the
-// migration it extends. A private in-memory SQLite database cannot be reached from another pool, and no other
-// runner can reach it either, so its lock is extended on the caller's pool.
-func (db *DB) openLeasePool() (*DB, error) {
-	dsn := db.dataSourceName
-	if db.driverName == "sqlite" && (strings.Contains(dsn, ":memory:") || strings.Contains(dsn, "mode=memory")) &&
-		!strings.Contains(dsn, "cache=shared") {
-		return db, nil
-	}
-	sqlDB, err := sql.Open(physicalDriverName(db.driverName), dsn)
+// openLeasePool opens the pool that extends a running migration's lock and marks complete a file run outside a
+// transaction, and renews through it the lock that owner took on migration seqNum, returning when the new lease began.
+// It is apart from the caller's pool, which the migration may be holding every connection of - a pool of one, say -
+// so that an extension never waits for the migration it extends. A new pool on the same DSN does not always reach the
+// caller's sequel_migrations: not a SQLite database that only its own connection can reach, nor one that the caller's
+// session points elsewhere, as with a search_path set on a pool of one. A renewal through the new pool proves that it
+// does; one that fails is made through the caller's pool instead, which then keeps the lock.
+func (db *DB) openLeasePool(ctx context.Context, sequenceName string, seqNum int, owner string) (*DB, time.Time, error) {
+	sqlDB, err := sql.Open(physicalDriverName(db.driverName), db.dataSourceName)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, time.Now(), errors.Trace(err)
 	}
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
@@ -2475,7 +2506,34 @@ func (db *DB) openLeasePool() (*DB, error) {
 	lease.pool.Store(sqlDB)
 	lease.telemetry.Store(db.telemetry.Load())
 	lease.simulatedRTT.Store(db.simulatedRTT.Load())
-	return lease, nil
+	renewedAt, err := renewMigrationLease(ctx, lease, sequenceName, seqNum, owner)
+	if err == nil {
+		return lease, renewedAt, nil
+	}
+	sqlDB.Close()
+	renewedAt, err = renewMigrationLease(ctx, db, sequenceName, seqNum, owner)
+	if err != nil {
+		return nil, renewedAt, errors.Trace(err)
+	}
+	return db, renewedAt, nil
+}
+
+// renewMigrationLease starts a new lease on the lock of migration seqNum through ex, as long as it is still owned by
+// owner, and returns when it began. It requires the renewal to come back before the new lease's deadline for an
+// extension, so that a run started on it can be stopped before it lapses. A statement that waited longer, on a row
+// lock say, may have written a lease that has already lapsed, since PostgreSQL fixes NOW() when a statement starts.
+func renewMigrationLease(ctx context.Context, ex *DB, sequenceName string, seqNum int, owner string) (time.Time, error) {
+	renewedAt := time.Now()
+	deadline := renewedAt.Add(migrationLease - migrationLeaseMargin)
+	renewCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	err := retryContention(func() error {
+		return renewMigrationLock(renewCtx, ex, sequenceName, seqNum, owner)
+	})
+	if err == nil && !time.Now().Before(deadline) {
+		err = errors.New("the migration lock was renewed too late to be kept")
+	}
+	return renewedAt, err
 }
 
 // extendMigrationLock extends the lock of a running migration, as long as it is still owned by owner. A variable, so
@@ -2497,9 +2555,13 @@ func renewMigrationLock(ctx context.Context, ex Executor, sequenceName string, s
 	return migrationLockHeld(ctx, ex, res, sequenceName, seqNum, owner)
 }
 
-// releaseMigrationLock gives up a migration lock held by owner, so that another runner can take it at once.
-func (db *DB) releaseMigrationLock(sequenceName string, seqNum int, owner string) (sql.Result, error) {
-	return db.execRetryingContention(
+// releaseMigrationLock gives up a migration lock held by owner, so that another runner can take it at once. It is
+// best-effort, and runs after ctx has ended too, since a stopped migration gives its lock up as a failed one does, but
+// only until the lease that began at leasedAt would lapse by itself.
+func (db *DB) releaseMigrationLock(ctx context.Context, sequenceName string, seqNum int, owner string, leasedAt time.Time) {
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), leasedAt.Add(migrationLease))
+	defer cancel()
+	_, _ = db.execRetryingContention(ctx,
 		`UPDATE sequel_migrations SET locked_before=NOW_UTC() WHERE seq_name=? AND seq_num=? AND locked_by=?`,
 		sequenceName, seqNum, owner)
 }
@@ -2614,9 +2676,9 @@ func retryContention(fn func() error) (err error) {
 // execRetryingContention executes a statement that is safe to repeat, retrying it on lock contention or a deadlock.
 // Migrate's bookkeeping statements are: concurrent first runs deadlock on SQL Server's key-range locks, and the
 // victim's statement was rolled back.
-func (db *DB) execRetryingContention(query string, args ...any) (res sql.Result, err error) {
+func (db *DB) execRetryingContention(ctx context.Context, query string, args ...any) (res sql.Result, err error) {
 	err = retryContention(func() error {
-		res, err = db.Exec(query, args...)
+		res, err = db.ExecContext(ctx, query, args...)
 		return err
 	})
 	return res, err
