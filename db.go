@@ -2368,7 +2368,7 @@ func (db *DB) takeMigrationLock(ctx context.Context, sequenceName string, seqNum
 		args = append(args, sequenceName, seqNum)
 	}
 	_, err = db.execRetryingContention(ctx, stmt, args...)
-	if err != nil && !isDuplicateKeyError(db.driverName, err) {
+	if err != nil && !IsDuplicateKeyError(err) {
 		return false, false, time.Time{}, err
 	}
 
@@ -2558,13 +2558,6 @@ func markMigrationComplete(ctx context.Context, ex Executor, sequenceName string
 		return err
 	}
 	return migrationLockHeld(ctx, ex, res, sequenceName, seqNum, owner)
-}
-
-// isDuplicateKeyError reports whether err is SQL Server's duplicate-key error: 2627 for a primary key or unique
-// constraint, 2601 for a unique index. The other drivers ignore duplicates in the statement itself.
-func isDuplicateKeyError(driverName string, err error) bool {
-	var msErr mssql.Error
-	return driverName == "mssql" && errors.As(err, &msErr) && (msErr.Number == 2627 || msErr.Number == 2601)
 }
 
 // migrationLease is how long a migration lock lasts unless extended, as set by the statements that take and extend
