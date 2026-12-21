@@ -467,5 +467,6 @@ func TestMigrate_CompletedOnIsTheEnd(t *testing.T) {
 	assert.NoError(db.Migrate(t.Context(), t.Name(), fstest.MapFS{"1.slow.sql": {Data: []byte(
 		"CREATE TABLE began (at " + timestampType + ");\nINSERT INTO began (at) VALUES (NOW_UTC());\n" + sleep + ";\n")}}))
 	took := queryFloat(t, db, "SELECT DATE_DIFF_MILLIS(m.completed_on, b.at) FROM sequel_migrations m, began b WHERE m.seq_name=?", t.Name())
-	assert.True(took >= 990, "completed %vms after it began", took)
+	// Well under the second slept, since SQL Server's WAITFOR can return tens of milliseconds early
+	assert.True(took >= 500, "completed %vms after it began", took)
 }
