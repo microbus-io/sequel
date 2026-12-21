@@ -442,3 +442,30 @@ func TestMigrate_AStatementCancelledBeforeItIsSentReportsTheContext(t *testing.T
 	assert.False(migrationCompleted(t, owner, t.Name(), 1))
 	assert.Equal(-1, tableRows(owner, "cancelled_a"), "the file was left applied")
 }
+
+// completed_on is when the file ended. On PostgreSQL, where NOW() is fixed for a transaction, it once was when the
+// file's transaction began.
+func TestMigrate_CompletedOnIsTheEnd(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	db := newTestDB(t)
+	if db.DriverName() == "sqlite" {
+		t.Skip("SQLite has no statement that sleeps")
+	}
+	sleep := map[string]string{
+		"mssql":       "WAITFOR DELAY '00:00:01'",
+		"pgx":         "SELECT pg_sleep(1)",
+		"cockroachdb": "SELECT pg_sleep(1)",
+		"mysql":       "SELECT SLEEP(1)",
+		"mariadb":     "SELECT SLEEP(1)",
+	}[db.DriverName()]
+	timestampType := map[string]string{"mssql": "DATETIME2(3)", "mysql": "DATETIME(3)", "mariadb": "DATETIME(3)"}[db.DriverName()]
+	if timestampType == "" {
+		timestampType = "TIMESTAMP(3)"
+	}
+	assert.NoError(db.Migrate(t.Context(), t.Name(), fstest.MapFS{"1.slow.sql": {Data: []byte(
+		"CREATE TABLE began (at " + timestampType + ");\nINSERT INTO began (at) VALUES (NOW_UTC());\n" + sleep + ";\n")}}))
+	took := queryFloat(t, db, "SELECT DATE_DIFF_MILLIS(m.completed_on, b.at) FROM sequel_migrations m, began b WHERE m.seq_name=?", t.Name())
+	assert.True(took >= 990, "completed %vms after it began", took)
+}

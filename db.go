@@ -2448,8 +2448,14 @@ func (db *DB) runMigrationInTx(ctx context.Context, run *migrationRun, statement
 func markMigrationComplete(ctx context.Context, ex Executor, sequenceName string, seqNum int, owner string) error {
 	stmt := `UPDATE sequel_migrations SET locked_before=NOW_UTC(), completed_on=NOW_UTC(), completed=1 WHERE seq_name=? AND seq_num=? AND locked_by=?`
 	switch ex.DriverName() {
-	case "mysql", "mariadb", "pgx", "cockroachdb":
+	case "mysql", "mariadb", "cockroachdb":
 		stmt = `UPDATE sequel_migrations SET locked_before=NOW_UTC(), completed_on=NOW_UTC(), completed=TRUE WHERE seq_name=? AND seq_num=? AND locked_by=?`
+	case "pgx":
+		// NOW() is fixed when the file's transaction begins. The half a millisecond makes the cast truncate, as
+		// NOW_UTC() does
+		stmt = `UPDATE sequel_migrations SET locked_before=NOW_UTC(), completed=TRUE,
+				completed_on=CAST((clock_timestamp() AT TIME ZONE 'UTC') - INTERVAL '500 microseconds' AS TIMESTAMP(3))
+				WHERE seq_name=? AND seq_num=? AND locked_by=?`
 	}
 	res, err := ex.ExecContext(ctx, stmt, sequenceName, seqNum, owner)
 	if err != nil {

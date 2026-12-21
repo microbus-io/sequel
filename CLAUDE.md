@@ -983,7 +983,8 @@ did the same. Now a file with two or more statements left after `-- DRIVER:` fil
   build in the same file keeps its table locked for the whole file, on SQLite the whole database, and locks that
   different statements take now overlap, so a deadlock with the application fails the file (the next `Migrate` runs it
   again). The README tells callers to split such files; a file must also hold no transaction control of its own.
-- On PostgreSQL `completed_on` records when the file's transaction began, since `NOW()` is fixed for a transaction.
+- On PostgreSQL the mark writes `completed_on` from `clock_timestamp()`, since `NOW()` is fixed when the file's
+  transaction begins. `TestMigrate_CompletedOnIsTheEnd` (fixtures) pins it.
 
 **The transaction takes the lock over from the lease** (`migrationRun`). Once it has written the lock row, no other
 runner can take the lock until it ends, and by then the file is complete or rolled back. So from then on the lease is
