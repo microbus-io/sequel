@@ -546,6 +546,84 @@ func isFromClauseEntryMessage(msg string) bool {
 	return strings.Contains(msg, "FROM-clause entry") || strings.Contains(msg, "no data source matches")
 }
 
+// IsDuplicateKeyError returns true if the error indicates that a statement would have given two rows the same value of
+// a primary key, a unique constraint or a unique index. Creating a unique constraint or index over rows that already
+// hold duplicates counts too. Recognizes the error from SQLite, MySQL, MariaDB, PostgreSQL, SQL Server, and
+// CockroachDB. Other constraint violations (not null, foreign key, check), and creating a table or a constraint whose
+// name is taken, return false.
+//
+// Inside [DB.Transact], the failed statement rolls the transaction back even if the closure handles the error, so test
+// the error that Transact returns. On PostgreSQL and CockroachDB, the failure aborts any transaction it happens in.
+//
+// As with [IsLockContentionError], the driver's native error code is preferred, and a substring match is the
+// fallback for errors whose driver type is not in the chain.
+func IsDuplicateKeyError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		// 23505 unique_violation (PostgreSQL and CockroachDB).
+		return pgErr.Code == "23505"
+	}
+	var myErr *mysql.MySQLError
+	if errors.As(err, &myErr) {
+		switch myErr.Number {
+		case 1062, // ER_DUP_ENTRY
+			1586,       // ER_DUP_ENTRY_WITH_KEY_NAME
+			1761, 1762, // ER_FOREIGN_DUPLICATE_KEY_*, a cascade that would duplicate a key of the child table
+			1859: // ER_DUP_UNKNOWN_IN_INDEX
+			return true
+		}
+		return false
+	}
+	var msErr mssql.Error
+	if errors.As(err, &msErr) {
+		switch msErr.Number {
+		case 2627, // violation of a primary key or unique constraint
+			2601, // violation of a unique index
+			1505: // CREATE UNIQUE INDEX found a duplicate
+			return true
+		case 1750:
+			// Could not create constraint, for the reason in an error before it
+			for _, e := range msErr.All {
+				if e.Number == 1505 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var liteErr *sqlite.Error
+	if errors.As(err, &liteErr) {
+		switch liteErr.Code() {
+		case 1555, // SQLITE_CONSTRAINT_PRIMARYKEY
+			2067, // SQLITE_CONSTRAINT_UNIQUE
+			2579: // SQLITE_CONSTRAINT_ROWID
+			return true
+		}
+		return false
+	}
+	return isDuplicateKeyMessage(err.Error())
+}
+
+// isDuplicateKeyMessage is the substring fallback for duplicate-key errors whose native driver type is not in the
+// error chain.
+func isDuplicateKeyMessage(msg string) bool {
+	switch {
+	case strings.Contains(msg, "UNIQUE constraint failed"): // SQLite
+		return true
+	case strings.Contains(msg, "Error 1062"), strings.Contains(msg, "Duplicate entry"): // MySQL, MariaDB
+		return true
+	case strings.Contains(msg, "SQLSTATE 23505"), strings.Contains(msg, "duplicate key value violates"): // PostgreSQL, CockroachDB
+		return true
+	case strings.Contains(msg, "Cannot insert duplicate key"), strings.Contains(msg, "a duplicate key was found"): // SQL Server
+		return true
+	}
+	return false
+}
+
 // IsConnectionError returns true if the error says the database could not be reached, or the connection to it was
 // lost, rather than anything about the statement: a refused, reset or closed connection, a server shutting down or
 // not accepting connections yet, a connection limit, or a server that refuses writes because it is read-only, as a

@@ -785,6 +785,21 @@ succeed. Every code listed is therefore about the server or the link, never abou
   the pool retries a dead connection on a fresh one and hides the error. The codes themselves are pinned by
   `TestErrors_IsConnectionError`.
 
+## Duplicate keys (`IsDuplicateKeyError`)
+
+A caller usually takes a duplicate key for "it is already there" and carries on, so a code wrongly included hides a
+real failure. Only codes that mean two rows would share a key are listed; a table or constraint name that is taken is
+not one.
+
+- **SQL Server's `1750` counts only with a `1505` before it.** go-mssqldb reports a statement's last error, and
+  `ADD CONSTRAINT ... UNIQUE` over duplicates ends in `1750` "could not create constraint", as does a constraint whose
+  name is taken (`2714`). `mssql.Error.All` tells them apart. It is read for `1750` alone: a duplicate elsewhere in a
+  batch that ended in another error does not make that error a duplicate key.
+- **MySQL's `1022` ER_DUP_KEY is left out**, since MySQL 5.7 raises it for a foreign key name that is taken. A cascade
+  that would duplicate a child's key has codes of its own (`1761`, `1762`).
+- **SQLite needs the extended code.** The primary one, 19, is every constraint violation.
+- `TestErrors_DuplicateKeyFromTheDatabase` (fixtures) pins each case against the real engines.
+
 ## Per-statement work is computed once (`querycache.go`)
 
 Everything sequel derives from a statement depends only on its driver and text: the virtual-function expansion,

@@ -192,6 +192,66 @@ func TestErrors_IsUndefinedTableError(t *testing.T) {
 	assert.False(IsUndefinedTableError(nil))
 }
 
+func TestErrors_IsDuplicateKeyError(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	assert.False(IsDuplicateKeyError(nil))
+
+	// Driver-native typed errors classified by code.
+	assert.True(IsDuplicateKeyError(&pgconn.PgError{Code: "23505"}))
+	for _, code := range []string{"23502", "23503", "23514", "42P07", "42710", "40001"} {
+		assert.False(IsDuplicateKeyError(&pgconn.PgError{Code: code}), "PostgreSQL %s", code)
+	}
+	for _, n := range []uint16{1062, 1586, 1761, 1762, 1859} {
+		assert.True(IsDuplicateKeyError(&mysql.MySQLError{Number: n}), "MySQL %d", n)
+	}
+	for _, n := range []uint16{1048, 1050, 1061, 1213, 1452, 1826} {
+		assert.False(IsDuplicateKeyError(&mysql.MySQLError{Number: n}), "MySQL %d", n)
+	}
+	for _, n := range []int32{2627, 2601, 1505} {
+		assert.True(IsDuplicateKeyError(mssql.Error{Number: n}), "SQL Server %d", n)
+	}
+	for _, n := range []int32{515, 547, 1205, 1750, 2714} {
+		assert.False(IsDuplicateKeyError(mssql.Error{Number: n}), "SQL Server %d", n)
+	}
+	// SQL Server's "could not create constraint" is decided by the error before it.
+	assert.True(IsDuplicateKeyError(mssql.Error{Number: 1750, All: []mssql.Error{{Number: 1505}, {Number: 1750}}}))
+	assert.False(IsDuplicateKeyError(mssql.Error{Number: 1750, All: []mssql.Error{{Number: 2714}, {Number: 1750}}}))
+	// Typed errors are also found through a wrapped chain.
+	assert.True(IsDuplicateKeyError(errors.Join(errors.New("op failed"), &pgconn.PgError{Code: "23505"})))
+	// A typed error's code decides, whatever its message says.
+	assert.False(IsDuplicateKeyError(&pgconn.PgError{Code: "22P02", Message: `invalid input: "Duplicate entry"`}))
+	assert.False(IsDuplicateKeyError(&mysql.MySQLError{Number: 1366, Message: "Incorrect value: 'UNIQUE constraint failed'"}))
+	assert.False(IsDuplicateKeyError(mssql.Error{Number: 245, Message: "Conversion failed: 'Cannot insert duplicate key'"}))
+
+	// Substring fallback.
+	duplicate := []string{
+		"constraint failed: UNIQUE constraint failed: users.email (2067)",                                 // SQLite
+		"Error 1062 (23000): Duplicate entry '1' for key 'users.PRIMARY'",                                 // MySQL, MariaDB
+		`ERROR: duplicate key value violates unique constraint "users_pkey" (SQLSTATE 23505)`,             // PostgreSQL, CockroachDB
+		`ERROR: could not create unique index "users_email" (SQLSTATE 23505)`,                             // PostgreSQL
+		"mssql: Violation of PRIMARY KEY constraint 'PK'. Cannot insert duplicate key in object 'users'.", // SQL Server 2627
+		"mssql: Cannot insert duplicate key row in object 'users' with unique index 'users_email'.",       // SQL Server 2601
+		"mssql: The CREATE UNIQUE INDEX statement terminated because a duplicate key was found.",          // SQL Server 1505
+	}
+	for _, msg := range duplicate {
+		assert.True(IsDuplicateKeyError(errors.New(msg)), "should be a duplicate key: %s", msg)
+	}
+	other := []string{
+		"syntax error near ')'",
+		"connection refused",
+		"constraint failed: NOT NULL constraint failed: users.email (1299)",
+		"constraint failed: FOREIGN KEY constraint failed (787)",
+		"Error 1826 (HY000): Duplicate foreign key constraint name 'fk'",
+		`ERROR: relation "users" already exists (SQLSTATE 42P07)`,
+		"mssql: There is already an object named 'users' in the database.",
+	}
+	for _, msg := range other {
+		assert.False(IsDuplicateKeyError(errors.New(msg)), "should not be a duplicate key: %s", msg)
+	}
+}
+
 func TestErrors_IsConnectionError(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)

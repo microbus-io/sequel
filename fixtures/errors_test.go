@@ -68,6 +68,71 @@ func TestErrors_UndefinedTableFromTheDatabase(t *testing.T) {
 	assert.Equal(db.DriverName() == "sqlite", sequel.IsUndefinedTableError(err), "a qualified star with no FROM-clause entry: %v", err)
 }
 
+// TestErrors_DuplicateKeyFromTheDatabase pins the classification against the error the database itself returns, for
+// every way a statement can duplicate a key, and for the violations and name clashes that are not one.
+func TestErrors_DuplicateKeyFromTheDatabase(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+
+	db := newTestDB(t)
+	driverName := db.DriverName()
+	for _, stmt := range []string{
+		"CREATE TABLE dup_parent (a INT NOT NULL, b INT NOT NULL, u INT NOT NULL UNIQUE, x INT NOT NULL, same INT NOT NULL, PRIMARY KEY (a, b))",
+		"CREATE UNIQUE INDEX dup_parent_x ON dup_parent (x)",
+		"INSERT INTO dup_parent (a, b, u, x, same) VALUES (1, 1, 1, 1, 7)",
+		"INSERT INTO dup_parent (a, b, u, x, same) VALUES (2, 2, 2, 2, 7)",
+		"CREATE TABLE dup_child (a INT NOT NULL, b INT NOT NULL UNIQUE, CONSTRAINT dup_fk FOREIGN KEY (a, b) REFERENCES dup_parent (a, b) ON UPDATE CASCADE)",
+		"INSERT INTO dup_child (a, b) VALUES (1, 1)",
+		"INSERT INTO dup_child (a, b) VALUES (2, 2)",
+	} {
+		_, err := db.ExecContext(ctx, stmt)
+		assert.Must(assert.NoError(err))
+	}
+
+	const insert = "INSERT INTO dup_parent (a, b, u, x, same) VALUES (?, ?, ?, ?, 7)"
+	_, err := db.ExecContext(ctx, insert, 1, 1, 9, 9)
+	assert.True(sequel.IsDuplicateKeyError(err), "a primary key: %v", err)
+	_, err = db.ExecContext(ctx, insert, 9, 9, 1, 9)
+	assert.True(sequel.IsDuplicateKeyError(err), "a unique constraint: %v", err)
+	_, err = db.ExecContext(ctx, insert, 9, 9, 9, 1)
+	assert.True(sequel.IsDuplicateKeyError(err), "a unique index: %v", err)
+	_, err = db.ExecContext(ctx, "UPDATE dup_parent SET u=? WHERE a=?", 1, 2)
+	assert.True(sequel.IsDuplicateKeyError(err), "an update: %v", err)
+	_, err = db.ExecContext(ctx, "CREATE UNIQUE INDEX dup_parent_same ON dup_parent (same)")
+	assert.True(sequel.IsDuplicateKeyError(err), "a unique index over duplicates: %v", err)
+	err = db.Transact(ctx, func(tx *sequel.Tx) error {
+		_, err := tx.ExecContext(ctx, insert, 1, 1, 9, 9)
+		return err
+	})
+	assert.True(sequel.IsDuplicateKeyError(err), "inside Transact: %v", err)
+	if driverName == "sqlite" {
+		_, err = db.ExecContext(ctx, "INSERT INTO dup_child (rowid, a, b) VALUES (1, 9, 9)")
+		assert.True(sequel.IsDuplicateKeyError(err), "a rowid: %v", err)
+	} else {
+		// SQLite adds no constraint to an existing table, and enforces foreign keys only when asked to
+		_, err = db.ExecContext(ctx, "ALTER TABLE dup_parent ADD CONSTRAINT dup_parent_same_c UNIQUE (same)")
+		assert.True(sequel.IsDuplicateKeyError(err), "a unique constraint over duplicates: %v", err)
+		_, err = db.ExecContext(ctx, "UPDATE dup_parent SET b=2 WHERE a=1")
+		assert.True(sequel.IsDuplicateKeyError(err), "a cascade: %v", err)
+		_, err = db.ExecContext(ctx, "INSERT INTO dup_child (a, b) VALUES (9, 9)")
+		assert.Error(err)
+		assert.False(sequel.IsDuplicateKeyError(err), "a foreign key: %v", err)
+	}
+
+	_, err = db.ExecContext(ctx, insert, 9, 9, 9, nil)
+	assert.Error(err)
+	assert.False(sequel.IsDuplicateKeyError(err), "a null: %v", err)
+	_, err = db.ExecContext(ctx, "CREATE TABLE dup_parent (a INT)")
+	assert.Error(err)
+	assert.False(sequel.IsDuplicateKeyError(err), "a table that exists: %v", err)
+	if driverName == "mssql" || driverName == "mysql" || driverName == "mariadb" {
+		_, err = db.ExecContext(ctx, "CREATE TABLE dup_other (a INT NOT NULL, b INT NOT NULL, CONSTRAINT dup_fk FOREIGN KEY (a, b) REFERENCES dup_parent (a, b))")
+		assert.Error(err)
+		assert.False(sequel.IsDuplicateKeyError(err), "a constraint name that is taken: %v", err)
+	}
+}
+
 // TestErrors_ConnectionErrorFromTheDatabase pins the classification against what the database and driver return:
 // a statement's own failures are not connection errors, and a statement on a connection the server has killed is.
 // SQLite has no connection to kill, and CockroachDB cancels a session rather than killing its connection, so on

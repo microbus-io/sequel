@@ -631,6 +631,17 @@ var pgErr *pgconn.PgError
 if errors.As(err, &pgErr) { ... }
 ```
 
+To recognize a duplicate key without a branch per driver, use `sequel.IsDuplicateKeyError`. It is true when a statement violates a primary key, a unique constraint or a unique index, on every supported database:
+
+```go
+_, err := db.ExecContext(ctx, "INSERT INTO users (email) VALUES (?)", email)
+if sequel.IsDuplicateKeyError(err) {
+    return errEmailTaken
+}
+```
+
+Inside `Transact`, test the error that `Transact` returns: a duplicate key rolls the transaction back even if the closure handles it.
+
 The two `database/sql` sentinels are deliberately **not** wrapped: `sql.ErrNoRows` and `sql.ErrTxDone` are routine control flow rather than failures, and they pass through exactly as `database/sql` returns them, so existing `err == sql.ErrNoRows` comparisons keep working. A `Conn` whose connection is gone returns `sql.ErrConnDone` unwrapped too (see [Holding a Connection](#holding-a-connection)). `errors.Is(err, sql.ErrNoRows)` works too, and is the more robust habit.
 
 Every other error - a driver error, a context cancellation - is wrapped, so never compare those with `==`; use `errors.Is`/`errors.As`. (Code that compares a driver error with `==` is broken with plain `database/sql` as well - drivers return distinct error values per occurrence - so in practice this asks nothing new.)
