@@ -934,6 +934,11 @@ shared-cache database never gets there: modernc waits for the lock through unloc
 context. The cost is that a database locked by something stuck makes `Migrate` wait rather than fail, as a held lease
 always has. `TestMigrate_AWaitingRunnerOutlastsATransaction` pins it.
 
+The steps before the lock wait the same way: making `sequel_migrations`, and reading which migrations are complete. A
+transaction that writes more than SQLite's page cache holds takes the exclusive lock then, not at its commit, so a
+replica that started during a large backfill could not even read, and its `Migrate` failed after `busy_timeout`.
+`TestMigrate_ARunnerStartsWhileATransactionLocksOutReaders` pins it.
+
 **Two files with one sequence number fail `Migrate`** before anything runs (`1.a.sql` and `1.b.sql`, or `1.sql` and
 `01.sql`). They were indexed by number, so one overwrote the other, ran alone, and the number was recorded as done, so
 fixing the files later reran nothing. Duplicates at or below the watermark are not checked: that number is decided,

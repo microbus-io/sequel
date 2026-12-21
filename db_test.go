@@ -1951,6 +1951,60 @@ func TestMigrate_AWaitingRunnerOutlastsATransaction(t *testing.T) {
 	assert.Equal(1, n)
 }
 
+// A SQLite transaction that writes more than the page cache holds locks out readers too, until it commits. A runner
+// that starts meanwhile can neither make the migrations table nor read which migrations are complete, and waits as it
+// does for a held lock, until its context ends.
+func TestMigrate_ARunnerStartsWhileATransactionLocksOutReaders(t *testing.T) {
+	t.Parallel()
+
+	for _, tableReady := range []bool{false, true} {
+		t.Run("table ready "+strconv.FormatBool(tableReady), func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+
+			dsn := "file:" + filepath.Join(t.TempDir(), "migrate.db")
+			first, err := Open("sqlite", dsn)
+			assert.Must(assert.NoError(err))
+			defer first.Close()
+			second, err := Open("sqlite", dsn+"?_pragma=busy_timeout(20)")
+			assert.Must(assert.NoError(err))
+			defer second.Close()
+			assert.NoError(first.Migrate(t.Context(), t.Name(), fstest.MapFS{}))
+			if tableReady {
+				assert.NoError(second.Migrate(t.Context(), t.Name(), fstest.MapFS{}))
+			}
+
+			// 8MB, against a page cache of 2MB
+			fs := fstest.MapFS{"1.big.sql": {Data: []byte("CREATE TABLE big (b BLOB);\n" +
+				"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<800) INSERT INTO big SELECT randomblob(10000) FROM n;\n" +
+				"SELECT sequel_test_sleep(1500);\n")}}
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				assert.NoError(first.Migrate(t.Context(), t.Name(), fs))
+			})
+			// Until readers are locked out
+			var n int
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+				err = second.QueryRow("SELECT COUNT(*) FROM sequel_migrations").Scan(&n)
+				if err != nil {
+					break
+				}
+			}
+			assert.True(IsLockContentionError(err), "readers were not locked out: %v", err)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			err = second.Migrate(ctx, t.Name(), fs)
+			cancel()
+			assert.True(errors.Is(err, context.DeadlineExceeded), "a wait whose context ended: %v", err)
+
+			assert.NoError(second.Migrate(t.Context(), t.Name(), fs))
+			wg.Wait()
+			assert.NoError(second.QueryRow("SELECT COUNT(*) FROM big").Scan(&n))
+			assert.Equal(800, n)
+		})
+	}
+}
+
 // A runner waiting for a migration that another runner holds stops waiting when its context ends, rather than
 // polling until the other runner completes the migration or its lease lapses. ctx ends once the poll has backed off to
 // its longest wait, which a sleep blind to ctx would finish first, most of a second late.

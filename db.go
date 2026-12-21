@@ -2073,8 +2073,13 @@ func (db *DB) createMigrationsTable(ctx context.Context) error {
 	// make the table, so a failure is taken as the column being there if it now is
 	const hasOwner = `SELECT COUNT(locked_by) FROM sequel_migrations WHERE 1=0`
 	var n int
-	if db.QueryRowContext(ctx, hasOwner).Scan(&n) == nil {
+	err = db.QueryRowContext(ctx, hasOwner).Scan(&n)
+	if err == nil {
 		return nil
+	}
+	if IsLockContentionError(err) {
+		// Says nothing of the column
+		return errors.Trace(err)
 	}
 	switch db.driverName {
 	case "mysql", "mariadb", "pgx", "cockroachdb":
@@ -2130,25 +2135,38 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 	// The migrations table is made once per DB. The table can still go away under an open DB - the database
 	// recreated (an in-memory SQLite, a testing database), or the table dropped - so a read that fails after the
 	// table was taken as made makes it again and reads once more. One that fails because ctx ended says nothing of
-	// the table.
+	// the table. Neither does one that fails on lock contention: a SQLite migration's transaction can lock out readers
+	// too, until it commits, so it is waited out as a held migration lock is.
 	assumed := db.migrationsTableReady.Load()
+	poll := migrationPollStart
 	for {
+		err = nil
 		if !db.migrationsTableReady.Load() {
 			err = db.createMigrationsTable(ctx)
-			if err != nil {
-				return errors.Trace(err)
+			if err == nil {
+				db.migrationsTableReady.Store(true)
 			}
-			db.migrationsTableReady.Store(true)
 		}
-		err = db.QueryRowContext(ctx, stmt, sequenceName).Scan(&nullableWatermark)
-		if err == nil || !assumed || ctx.Err() != nil {
+		if err == nil {
+			err = db.QueryRowContext(ctx, stmt, sequenceName).Scan(&nullableWatermark)
+			if err != nil && assumed && ctx.Err() == nil && !IsLockContentionError(err) {
+				assumed = false
+				db.migrationsTableReady.Store(false)
+				continue
+			}
+		}
+		if err == nil {
 			break
 		}
-		assumed = false
-		db.migrationsTableReady.Store(false)
-	}
-	if err != nil {
-		return errors.Trace(err)
+		if !IsLockContentionError(err) {
+			return errors.Trace(err)
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("unable to read the completed migrations", ctx.Err())
+		case <-time.After(poll + rand.N(poll/4)):
+		}
+		poll = min(2*poll, migrationPollMax)
 	}
 	watermark := 0
 	if nullableWatermark.Valid {
@@ -2201,7 +2219,7 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 	}()
 
 	// Execute the migrations
-	poll := migrationPollStart
+	poll = migrationPollStart
 	for len(sequenceNumbersToRun) > 0 {
 		seqNum := sequenceNumbersToRun[0]
 
