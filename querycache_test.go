@@ -228,8 +228,8 @@ func TestQueryCache_Concurrent(t *testing.T) {
 }
 
 // TestQueryCache_ConcurrentErrorTrace traces the same cached unpacking error from many goroutines. Tracing
-// appends to the error's stack, so without the stack clipped the appends would race into one shared array. The
-// malformed JSON_FIELD path is traced three deep, which leaves spare capacity in the stack. Run with -race.
+// must copy the error's stack, or the appends would race into one shared array. The malformed JSON_FIELD path is
+// traced three deep, which leaves spare capacity in the stack. Run with -race.
 func TestQueryCache_ConcurrentErrorTrace(t *testing.T) {
 	t.Parallel()
 

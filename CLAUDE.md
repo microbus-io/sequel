@@ -836,14 +836,6 @@ hand while it sweeps; the sweep stops after two full turns and evicts where it s
 `RegisterVirtualFunc` clears the cache. An entry computed against the old registry and inserted after the clear would
 be stale, so `clear` bumps a generation and `insert` drops an entry computed under an older one.
 
-### A cached error must have its stack clipped
-
-Unpacking errors are cached too, and each execution returns `errors.Trace(pq.err)`. `Trace` builds a new error that
-**shares** the wrapped error's `Stack` slice and appends a frame to it, so if that slice has spare capacity,
-concurrent executions write the same slot. `newPreparedQuery` clips the stack, so every append reallocates. A
-malformed `JSON_FIELD` path is traced three deep, which leaves spare capacity; `TestQueryCache_ConcurrentErrorTrace`
-fails under `-race` without the clip. The race predates this cache: the LRU cached the same errors.
-
 ### `queryOp`, not a closure
 
 `begin` returns a `queryOp` value with a `finish` method rather than a finish closure, because a returned closure is

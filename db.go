@@ -1922,18 +1922,18 @@ func CreateTestingDatabase(driverName string, baseDataSourceName string, uniqueT
 		}
 		masterDB, err := OpenSingleton(driverName, masterDataSourceName)
 		if err != nil {
-			return "", errors.New("failed to open master database", err)
+			return "", errors.New("failed to open master database: %w", err)
 		}
 		defer masterDB.Close()
 
 		// Create the testing database
 		_, err = masterDB.Exec("DROP DATABASE IF EXISTS " + testingDatabaseName)
 		if err != nil {
-			return "", errors.New("failed to drop database %s", testingDatabaseName, err)
+			return "", errors.New("failed to drop database %s: %w", testingDatabaseName, err)
 		}
 		_, err = masterDB.Exec("CREATE DATABASE " + testingDatabaseName)
 		if err != nil {
-			return "", errors.New("failed to create database %s", testingDatabaseName, err)
+			return "", errors.New("failed to create database %s: %w", testingDatabaseName, err)
 		}
 
 		// Cleanup leftover testing databases, on a best-effort basis. This is the
@@ -2163,7 +2163,7 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 		}
 		select {
 		case <-ctx.Done():
-			return errors.New("unable to read the completed migrations", ctx.Err())
+			return errors.New("unable to read the completed migrations: %w", ctx.Err())
 		case <-time.After(poll + rand.N(poll/4)):
 		}
 		poll = min(2*poll, migrationPollMax)
@@ -2176,7 +2176,7 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 	// Read migrations from FS
 	files, err := fs.ReadDir(fileSys, ".")
 	if err != nil {
-		return errors.New("unable to read directory", err)
+		return errors.New("unable to read directory: %w", err)
 	}
 	var sequenceNumbersToRun []int
 	migrations := map[int]string{}
@@ -2201,7 +2201,7 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 		sequenceNumbersToRun = append(sequenceNumbersToRun, seqNum)
 		content, err := fs.ReadFile(fileSys, file.Name())
 		if err != nil {
-			return errors.New("unable to read file %s", file.Name(), err)
+			return errors.New("unable to read file %s: %w", file.Name(), err)
 		}
 		migrations[seqNum] = string(content)
 		fileNames[seqNum] = file.Name()
@@ -2237,7 +2237,7 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 			// the way of every write: poll until it completes the migration or its lease lapses
 			select {
 			case <-ctx.Done():
-				return errors.New("unable to take the lock of migration %s", fileNames[seqNum], ctx.Err())
+				return errors.New("unable to take the lock of migration %s: %w", fileNames[seqNum], ctx.Err())
 			case <-time.After(poll + rand.N(poll/4)):
 			}
 			poll = min(2*poll, migrationPollMax)
@@ -2256,7 +2256,7 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 		}
 		if err != nil {
 			db.releaseMigrationLock(ctx, sequenceName, seqNum, owner, leasedAt)
-			return errors.New("unable to take the lock of migration %s", fileNames[seqNum], err)
+			return errors.New("unable to take the lock of migration %s: %w", fileNames[seqNum], err)
 		}
 		statements := migrationStatements(db.driverName, migrations[seqNum])
 		inTx := migrationInTransaction(db.driverName, len(statements))
@@ -2305,7 +2305,7 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 				// wait for it, so that the two do not run the same migration at once
 				cancelRun()
 				if runErr := <-done; runErr != nil {
-					err = errors.New("unable to extend the migration lock", extendErr)
+					err = errors.New("unable to extend the migration lock: %w", extendErr)
 				}
 				exit = true
 			}
@@ -2317,7 +2317,7 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 
 		if err != nil {
 			db.releaseMigrationLock(ctx, sequenceName, seqNum, owner, leasedAt)
-			return errors.New("error running migration %s", fileNames[seqNum], err)
+			return errors.New("error running migration %s: %w", fileNames[seqNum], err)
 		}
 
 		if !inTx {
@@ -2331,7 +2331,7 @@ func (db *DB) Migrate(ctx context.Context, sequenceName string, fileSys fs.FS) (
 			cancelMark()
 			if err != nil {
 				db.releaseMigrationLock(ctx, sequenceName, seqNum, owner, leasedAt)
-				return errors.New("unable to mark migration %s as complete", fileNames[seqNum], err)
+				return errors.New("unable to mark migration %s as complete: %w", fileNames[seqNum], err)
 			}
 		}
 		sequenceNumbersToRun = sequenceNumbersToRun[1:]

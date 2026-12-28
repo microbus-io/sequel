@@ -17,7 +17,6 @@ limitations under the License.
 package sequel
 
 import (
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -49,8 +48,7 @@ type preparedQuery struct {
 	key queryKey
 	// text is the unpacked statement, or the original one when unpacking failed.
 	text string
-	// err is the unpacking error. Its stack is clipped, so tracing it again on concurrent executions does not
-	// append into a shared array.
+	// err is the unpacking error.
 	err error
 
 	op       string
@@ -85,9 +83,6 @@ func newPreparedQuery(driverName string, query string) *preparedQuery {
 		}
 	}
 	if err != nil {
-		if te, ok := err.(*errors.TracedError); ok {
-			te.Stack = slices.Clip(te.Stack)
-		}
 		pq.text = query
 		pq.err = err
 	} else {

@@ -7,7 +7,7 @@ tool github.com/microbus-io/copyrighter
 require (
 	github.com/go-sql-driver/mysql v1.10.2
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/microbus-io/errors v1.0.1
+	github.com/microbus-io/errors v1.4.0
 	github.com/microbus-io/testarossa v0.7.4
 	github.com/microsoft/go-mssqldb v1.12.0
 	go.opentelemetry.io/otel v1.47.0
