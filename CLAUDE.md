@@ -1382,6 +1382,26 @@ The zero value is off, and a negative duration is clamped to zero rather than wr
 pause. `simulateRTT` returns immediately on a zero delay, so a production pool pays one comparison per
 operation.
 
+## `modernc.org/libc` is pinned to the SQLite driver's version
+
+`modernc.org/sqlite` is SQLite's C code translated to Go against one version of `modernc.org/libc`, and its docs require
+a project to use exactly the `libc` in the driver's own `go.mod`: no other pairing is validated by its authors. Nothing
+enforces it. `go get -u` raises every indirect dependency to its latest, `libc` included, the build succeeds, and the
+suite can pass on one platform while another misbehaves. Sequel v1.22.0 shipped with such a mismatch.
+
+A `go.mod` version is a minimum, and a build uses one version of a module, the highest that anything in it asks for. So
+a `libc` too new here is too new in every application that imports sequel. The reverse is out of sequel's hands: an
+application whose other dependencies ask for a newer `libc` gets that one, and must upgrade the SQLite driver to a
+release that wants it, or force the version with a `replace` in its own `go.mod`.
+
+After any `go get -u`, or an upgrade of the driver, set it back and tidy:
+
+```
+grep 'modernc.org/libc ' $(go list -m -f '{{.GoMod}}' modernc.org/sqlite)
+go get modernc.org/libc@<that version>
+go mod tidy
+```
+
 ## One driver name per engine, and schemes that name it
 
 **Every engine is its own driver name**: `mysql`, `mariadb`, `pgx`, `cockroachdb`, `mssql`, `sqlite`. There are no
