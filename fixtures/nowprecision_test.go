@@ -182,10 +182,10 @@ func TestVF_NowUTCPrecision(t *testing.T) {
 	assert.True(whole("NOW_UTC(3)", 1), "NOW_UTC(3) is finer than milliseconds")
 }
 
-// TestVF_NowUTCTruncatesInOneStatement compares NOW_UTC(p) with NOW_UTC(6) in one statement, where every engine
-// reads its clock once, so the two are the same instant at two precisions. NOW_UTC(p) must not be after it, and must
-// be less than one of its units before it: truncated, neither rounded up nor cut too far. A rounding expansion fails
-// about half the samples at every precision, however fast the round trip.
+// TestVF_NowUTCTruncatesInOneStatement compares NOW_UTC(p) with NOW_UTC(6) in one statement, where every engine but
+// SQL Server reads its clock once, so the two are the same instant at two precisions. NOW_UTC(p) must not be after it,
+// and must be less than one of its units before it: truncated, neither rounded up nor cut too far. A rounding expansion
+// fails about half the samples at every precision, however fast the round trip.
 func TestVF_NowUTCTruncatesInOneStatement(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
@@ -194,6 +194,13 @@ func TestVF_NowUTCTruncatesInOneStatement(t *testing.T) {
 	tolerance := 0.0
 	if db.DriverName() == "sqlite" {
 		tolerance = 0.1
+	}
+	// SQL Server now and then reads the clock separately for each call, about once in 10,000 statements, and a tick
+	// between the two reads as a miss. Outliers are allowed rather than sampled again, because cutting too far at a fine
+	// precision misses in only a few percent of the samples, which a second try would hide.
+	outliers := 0
+	if db.DriverName() == "mssql" {
+		outliers = 2
 	}
 	for p := range 6 {
 		now := "NOW_UTC(" + strconv.Itoa(p) + ")"
@@ -220,8 +227,8 @@ func TestVF_NowUTCTruncatesInOneStatement(t *testing.T) {
 					early++
 				}
 			}
-			assert.Equal(0, ahead, "%s was after NOW_UTC(6) in %d of 200 statements", now, ahead)
-			assert.Equal(0, early, "%s was a unit or more before NOW_UTC(6) in %d of 200 statements", now, early)
+			assert.True(ahead <= outliers, "%s was after NOW_UTC(6) in %d of 200 statements", now, ahead)
+			assert.True(early <= outliers, "%s was a unit or more before NOW_UTC(6) in %d of 200 statements", now, early)
 		})
 	}
 }
@@ -242,7 +249,16 @@ func TestVF_DateAddMillisToNowUTCIsExact(t *testing.T) {
 		t.Run(now, func(t *testing.T) {
 			assert := testarossa.For(t)
 			for _, ms := range []int64{400, 1500, -250, 1, 86_400_123} {
-				diff := queryFloat(t, db, "SELECT DATE_DIFF_MILLIS(DATE_ADD_MILLIS("+now+", ?), "+now+")", ms)
+				// SQL Server now and then reads the clock separately for each NOW_UTC, and a tick between the two adds
+				// to the difference. Rounding is off every time, so only a repeated mismatch is a failure. The base
+				// must stay a literal NOW_UTC, not a column of a subquery, or it is not widened.
+				var diff float64
+				for range 3 {
+					diff = queryFloat(t, db, "SELECT DATE_DIFF_MILLIS(DATE_ADD_MILLIS("+now+", ?), "+now+")", ms)
+					if math.Abs(diff-float64(ms)) < tolerance {
+						break
+					}
+				}
 				assert.True(math.Abs(diff-float64(ms)) < tolerance, "%s plus %d ms is %v ms later", now, ms, diff)
 			}
 		})

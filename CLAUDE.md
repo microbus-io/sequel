@@ -100,6 +100,23 @@ into it would. `TestVF_DateAddMillisToNowUTCIsExact` pins the `NOW_UTC` case.
 truncated, which is never ahead of the clock, and padded back to three digits with zeros. The
 `DATE_ADD_MILLIS(NOW_UTC(p), ?)` subtests of `TestVF_NowUTCNeverAheadOfItsColumn` pin it.
 
+**On SQL Server, two `NOW_UTC()` calls in one statement can differ**, and that is left alone. SQL Server does not
+promise that two `SYSUTCDATETIME()` calls in a statement read the clock once: on 2019, 45 of some 390,000 statements
+came out 10 to 20 ms apart. The other engines fix the time for the statement (MySQL, MariaDB, SQLite) or the transaction
+(PostgreSQL, CockroachDB). Rejected:
+
+- **`GETUTCDATE()`** makes no such promise either, and its 3 ms precision cannot give `NOW_UTC(6)`.
+- **The transaction's begin time** (`sys.dm_tran_active_transactions`) is a local `datetime` of the same precision,
+  needs a server-level permission, and is stale late in a long transaction, which would shorten a lease.
+- **A `DECLARE @now` ahead of the statement** cannot serve a `DEFAULT`, a `CHECK` or a view, and `NOW_UTC` would no
+  longer be a plain in-place expansion. Too many special cases for so rare a gap.
+- **Binding the time from Go** uses each application server's clock, so skew between replicas would reach leases.
+
+A test that compares two `NOW_UTC` calls must therefore allow for a tick between them on SQL Server.
+`TestVF_DateAddMillisToNowUTCIsExact` measures a mismatch again, since a rounding bug misses every time.
+`TestVF_NowUTCTruncatesInOneStatement` allows a few outliers instead, since a bug there can miss in only a few percent
+of its samples, which measuring again would hide.
+
 ## PostgreSQL sessions are pinned to UTC (`pinSessionTimeZoneUTC`)
 
 `NOW_UTC()` on PostgreSQL is built on `NOW() AT TIME ZONE 'UTC'`, a zone-less `timestamp` holding UTC wall time.
