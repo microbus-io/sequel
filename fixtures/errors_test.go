@@ -19,11 +19,15 @@ package fixtures
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/microbus-io/errors"
 	"github.com/microbus-io/sequel"
 	"github.com/microbus-io/testarossa"
+	"modernc.org/sqlite"
 )
 
 // TestErrors_UndefinedTableFromTheDatabase pins the classification against the error the database itself returns:
@@ -155,6 +159,21 @@ func TestErrors_ConnectionErrorFromTheDatabase(t *testing.T) {
 	assert.Error(err)
 	assert.False(sequel.IsConnectionError(err), "a missing table: %v", err)
 
+	// pgx's own sentinel, from a connection closed under a caller that reached it directly.
+	if name := db.DriverName(); name == "pgx" || name == "cockroachdb" {
+		conn, err := db.DB.Conn(ctx)
+		assert.Must(assert.NoError(err))
+		_ = conn.Raw(func(driverConn any) error {
+			pgxConn := driverConn.(*stdlib.Conn).Conn()
+			assert.NoError(pgxConn.Close(ctx))
+			_, err = pgxConn.Exec(ctx, "SELECT 1")
+			return nil
+		})
+		conn.Close()
+		assert.Error(err)
+		assert.True(sequel.IsConnectionError(err), "a statement on a closed pgx connection: %T %v", err, err)
+	}
+
 	var idQuery, kill string
 	switch db.DriverName() {
 	case "pgx":
@@ -186,4 +205,179 @@ func TestErrors_ConnectionErrorFromTheDatabase(t *testing.T) {
 	}
 	assert.Error(err, "the killed connection kept answering")
 	assert.True(sequel.IsConnectionError(err), "a statement on a killed connection: %T %v", err, err)
+}
+
+// contentionTable makes a table with rows 1 and 2, for transactions to contend for.
+func contentionTable(t *testing.T, db *sequel.DB) {
+	t.Helper()
+	assert := testarossa.For(t)
+	for _, stmt := range []string{
+		"CREATE TABLE contended (id INT NOT NULL PRIMARY KEY, n INT NOT NULL)",
+		"INSERT INTO contended (id, n) VALUES (1, 0)",
+		"INSERT INTO contended (id, n) VALUES (2, 0)",
+	} {
+		_, err := db.Exec(stmt)
+		assert.Must(assert.NoError(err))
+	}
+}
+
+// TestErrors_DeadlockFromTheDatabase pins the classification against the error of a real deadlock: two transactions
+// that each update the row the other holds. SQLite locks no rows; TestErrors_SQLiteContention covers it.
+func TestErrors_DeadlockFromTheDatabase(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	db := newTestDB(t)
+	if db.DriverName() == "sqlite" {
+		t.Skip("SQLite locks no rows")
+	}
+	contentionTable(t, db)
+
+	const update = "UPDATE contended SET n=n+1 WHERE id=?"
+	var txs [2]*sequel.Tx
+	for i := range txs {
+		tx, err := db.BeginTx(ctx, nil)
+		assert.Must(assert.NoError(err))
+		defer tx.Rollback()
+		_, err = tx.ExecContext(ctx, update, i+1)
+		assert.Must(assert.NoError(err))
+		txs[i] = tx
+	}
+	results := make(chan error, len(txs))
+	for i, tx := range txs {
+		go func() {
+			_, err := tx.ExecContext(ctx, update, 2-i)
+			_ = tx.Rollback() // Lets the other one through
+			results <- err
+		}()
+	}
+	victims := 0
+	for range txs {
+		if err := <-results; err != nil {
+			victims++
+			assert.True(sequel.IsLockContentionError(err), "a deadlock: %T %v", err, err)
+			assert.False(sequel.IsConnectionError(err), "a deadlock: %T %v", err, err)
+		}
+	}
+	assert.NotEqual(0, victims, "no deadlock")
+}
+
+// TestErrors_LockWaitTimeoutFromTheDatabase pins the classification against the error of a wait for a row lock that
+// timed out. PostgreSQL and CockroachDB wait forever unless told otherwise, and then report lock_not_available,
+// which is not taken for contention.
+func TestErrors_LockWaitTimeoutFromTheDatabase(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	db := newTestDB(t)
+	var setTimeout string
+	switch db.DriverName() {
+	case "mysql", "mariadb":
+		setTimeout = "SET SESSION innodb_lock_wait_timeout=1"
+	case "mssql":
+		setTimeout = "SET LOCK_TIMEOUT 200"
+	default:
+		t.Skip("no lock wait timeout of its own")
+	}
+	contentionTable(t, db)
+
+	const update = "UPDATE contended SET n=n+1 WHERE id=?"
+	holder, err := db.BeginTx(ctx, nil)
+	assert.Must(assert.NoError(err))
+	defer holder.Rollback()
+	_, err = holder.ExecContext(ctx, update, 1)
+	assert.Must(assert.NoError(err))
+	waiter, err := db.BeginTx(ctx, nil)
+	assert.Must(assert.NoError(err))
+	defer waiter.Rollback()
+	_, err = waiter.ExecContext(ctx, setTimeout)
+	assert.Must(assert.NoError(err))
+	_, err = waiter.ExecContext(ctx, update, 1)
+	assert.Error(err)
+	assert.True(sequel.IsLockContentionError(err), "a lock wait timeout: %T %v", err, err)
+}
+
+// TestErrors_SQLiteContention pins the classification against SQLite's own errors: a database file that another
+// connection holds, a table that a statement of the same connection is reading, and a deadlock between two
+// connections to a shared cache, where the driver waits for any other lock.
+func TestErrors_SQLiteContention(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	check := func(err error, code int, what string) {
+		t.Helper()
+		var liteErr *sqlite.Error
+		if assert.True(errors.As(err, &liteErr), "%s: %v", what, err) {
+			assert.Equal(code, liteErr.Code()&0xff, "%s: %v", what, err)
+		}
+		assert.True(sequel.IsLockContentionError(err), "%s: %v", what, err)
+	}
+
+	// SQLITE_BUSY
+	file, err := sequel.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "busy.db")+"?_pragma=busy_timeout(1)")
+	assert.Must(assert.NoError(err))
+	defer file.Close()
+	contentionTable(t, file)
+	holder, err := file.BeginTx(ctx, nil)
+	assert.Must(assert.NoError(err))
+	defer holder.Rollback()
+	_, err = holder.ExecContext(ctx, "UPDATE contended SET n=1")
+	assert.NoError(err)
+	_, err = file.ExecContext(ctx, "UPDATE contended SET n=2")
+	check(err, 5, "a locked file")
+
+	dsn, err := sequel.CreateTestingDatabase("sqlite", "", t.Name())
+	assert.Must(assert.NoError(err))
+	shared, err := sequel.Open("sqlite", dsn)
+	assert.Must(assert.NoError(err))
+	defer shared.Close()
+	contentionTable(t, shared)
+	_, err = shared.Exec("CREATE TABLE other (id INT)")
+	assert.NoError(err)
+
+	// SQLITE_LOCKED, within one connection
+	conn, err := shared.Conn(ctx)
+	assert.Must(assert.NoError(err))
+	defer conn.Close()
+	rows, err := conn.QueryContext(ctx, "SELECT id FROM contended")
+	assert.Must(assert.NoError(err))
+	assert.True(rows.Next())
+	_, err = conn.ExecContext(ctx, "DROP TABLE contended")
+	check(err, 6, "a table being read")
+	assert.NoError(rows.Close())
+
+	// SQLITE_LOCKED, between two connections to a shared cache: each waits for the other
+	var n int
+	var txs [2]*sequel.Tx
+	for i := range txs {
+		tx, err := shared.BeginTx(ctx, nil)
+		assert.Must(assert.NoError(err))
+		defer tx.Rollback()
+		assert.NoError(tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM contended").Scan(&n))
+		txs[i] = tx
+	}
+	_, err = txs[0].ExecContext(ctx, "INSERT INTO other (id) VALUES (1)")
+	assert.NoError(err)
+	results := make(chan error, len(txs))
+	for i, stmt := range []string{"UPDATE contended SET n=1", "INSERT INTO other (id) VALUES (2)"} {
+		go func() {
+			_, err := txs[i].ExecContext(ctx, stmt)
+			_ = txs[i].Rollback() // Lets the other one through
+			results <- err
+		}()
+	}
+	victims := 0
+	for range txs {
+		if err := <-results; err != nil {
+			victims++
+			check(err, 6, "a shared cache")
+		}
+	}
+	assert.NotEqual(0, victims, "no deadlock")
 }

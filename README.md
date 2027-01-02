@@ -336,6 +336,7 @@ err := db.Transact(ctx, func(tx *sequel.Tx) error {
 ```
 
 - **Retry-safe by re-running.** A retried attempt re-executes the closure from the start in a new transaction (the previous attempt is rolled back), so the closure must be safe to run more than once - any non-transactional side effects it performs may repeat. Because retries re-run the Go code rather than replay recorded statements, a transaction whose control flow depends on data committed by another transaction between attempts stays correct.
+- **Retried by type, not by text.** The closure's error is retried when the driver's own lock error is in its chain, so wrap a statement's error with `%w` or `errors.Trace`, not `%v`. To raise contention on purpose, such as in a test, return `sequel.ErrLockContention`.
 - **No partial commits.** The `Tx` passed to the closure records the first error and short-circuits every statement after it, so the transaction never commits half its work even if the closure forgets to check an error. This covers every way an error surfaces: a failed `Exec`/`Query`/`InsertReturnID` statement, an error while iterating a result set (a `rows.Scan` failure, a streaming error from `rows.Err()`, or an error from `rows.Close()`, where a driver may find a failed statement among the results it discards), a failed `QueryRow(...).Scan` - with `sql.ErrNoRows` exempt, since a missing row is normal control flow rather than a failure - executions of a prepared statement, whether prepared inside the transaction (`tx.Prepare`) or bound to it (`tx.Stmt`), and every failure or misuse of a batch: a failed statement or scan, and a batch never sent or never closed (`tx.Batch`, see [Statement Batches](#statement-batches)).
 - **SQL Server `XACT_ABORT ON`.** Applied automatically inside `Transact` so any statement error aborts the whole transaction server-side.
 
@@ -643,6 +644,15 @@ if sequel.IsDuplicateKeyError(err) {
 ```
 
 Inside `Transact`, test the error that `Transact` returns: a duplicate key rolls the transaction back even if the closure handles it.
+
+`sequel.IsUndefinedTableError`, `sequel.IsLockContentionError` and `sequel.IsConnectionError` recognize a missing table, lock contention and a lost connection in the same way. All four look for the driver's own error in the chain and never search the error's text, which can hold user data. An error that was flattened into text, such as with `fmt.Errorf("...: %v", err)`, is therefore not recognized: wrap it with `%w` or `errors.Trace`.
+
+`IsConnectionError` has one more rule. It also recognizes the errors of the network and of `database/sql`, such as `driver.ErrBadConn`, and a few lost connections that a driver reports as plain text with no type of their own. Those are matched by their complete message, so any error in the chain that wraps no other and reads exactly as one of these counts as a lost connection, even if your own code made it:
+
+- `bad connection` (MySQL, MariaDB)
+- `TLS Handshake failed: cannot read handshake packet: EOF`, or the same ending in `unexpected EOF` (SQL Server)
+
+Keep this in mind if you retry on `IsConnectionError`: do not give an application error one of these as its whole message. A longer message that contains one is not matched.
 
 The two `database/sql` sentinels are deliberately **not** wrapped: `sql.ErrNoRows` and `sql.ErrTxDone` are routine control flow rather than failures, and they pass through exactly as `database/sql` returns them, so existing `err == sql.ErrNoRows` comparisons keep working. A `Conn` whose connection is gone returns `sql.ErrConnDone` unwrapped too (see [Holding a Connection](#holding-a-connection)). `errors.Is(err, sql.ErrNoRows)` works too, and is the more robust habit.
 

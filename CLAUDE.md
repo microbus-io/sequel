@@ -757,8 +757,7 @@ the pool in place; a closed singleton leaves `singletonsMap`, and the next `Open
 
 Every error sequel returns from an operation is wrapped with `errors.Trace` at the API boundary, attaching
 the stack of the failing call site. The wrapper preserves `Unwrap` and the message verbatim, so
-`errors.Is`/`errors.As`, `IsLockContentionError` (typed via `errors.As`, plus the message-substring
-fallback) and retry classification all see through it.
+`errors.Is`/`errors.As`, `IsLockContentionError` and retry classification all see through it.
 
 Two exemptions, and one ordering rule, are load-bearing:
 
@@ -775,6 +774,35 @@ Two exemptions, and one ordering rule, are load-bearing:
   record what the driver reported, not the wrapper.
 - Latches (`recordErr`, `Rows`/`Row` `latch`) may receive either form; they classify with `errors.Is`/
   `errors.As`, so it does not matter which.
+
+## Errors are classified by type, never by searching their text
+
+`IsLockContentionError`, `IsUndefinedTableError`, `IsDuplicateKeyError` and `IsConnectionError` decide by the driver's
+own error in the chain. They once fell back to `strings.Contains` over `err.Error()` when there was none, and that text
+can hold user data: `Transact` classifies whatever its closure returns, so an application error quoting a name that read
+"database is locked" was retried, and in dwarf ran a task about 80 times in 6 seconds. No better pattern fixes that,
+since user data can imitate any. Do not add a fallback back for an error that someone flattened with `%v`: the remedy
+is `%w`. The pinned drivers always return their type for what the server reports, CockroachDB's retry errors included
+(a `PgError` with `40001`) and SQL Server's `1205` and `1222` (an `mssql.Error`).
+
+Two cases still read text, each narrowed to a single error's own message:
+
+- **SQLite's missing table** has the generic code 1, so the `*sqlite.Error`'s message must start with
+  `SQL logic error: no such table: `. Its start, because other messages under that code quote identifiers and bound
+  arguments (`bad JSON path: '...'`). `TestErrors_SQLiteUndefinedTable` pins it.
+- **Lost connections that a driver reports as plain text** (`plainConnectionErrors`) are compared whole, against errors
+  that wrap no other. They are go-sql-driver/mysql's unexported `errBadConnNoWrite`, which escapes only while
+  connecting, and go-mssqldb's TLS handshake cut off by the server, which it flattens with `%v`.
+  `TestErrors_MySQLConnectionLostAtLogin` and `TestErrors_SQLServerConnectionLostInTLSHandshake` get them from the
+  drivers, so an upgrade that rewords one fails.
+
+go-mssqldb flattens a few more that cannot be told apart, because their text includes the socket error and its
+addresses: a reset or timeout in the TLS handshake (`TLS Handshake failed: ...`), and, only with `disableretry=true` in
+the DSN, a failed send (`failed to send SQL Batch: ...`, and the same for RPC, `BEGIN`, `COMMIT` and `ROLLBACK`).
+Without that setting the failed send comes as a `RetryableError`, which is `driver.ErrBadConn`. They are not recognized.
+
+`ErrLockContention` is for contention raised on purpose, such as fault injection, which once relied on the text. It
+makes `Transact` retry, but it does not count in `sequel_lock_contention`, since no operation failed.
 
 ## Connection errors (`IsConnectionError`)
 
@@ -1235,10 +1263,8 @@ classified for the `sequel_lock_contention` counter. Classifying opportunistical
 several times per error. `Transact` does **not** separately increment the counter; it only reads the error
 to decide whether to retry. Each failed attempt still counts exactly once - at whichever operation failed,
 statement *or* commit - which is the correct semantics: N contended attempts -> N increments. The classification
-itself decides a typed driver error (`PgError`, `MySQLError`, `mssql.Error`, `sqlite.Error`) by its code alone and
-reads the message only when no driver type is in the chain: a duplicate key whose value happened to contain "restart
-transaction" once counted as contention, and `Transact` re-ran a closure that was not safe to repeat. Statements
-short-circuited in `Transact` mode return before the wrapper, so they emit no span, metric, or log.
+itself goes by the driver's error code (see "Errors are classified by type"). Statements short-circuited in `Transact`
+mode return before the wrapper, so they emit no span, metric, or log.
 
 ### `BEGIN`, `COMMIT` and `ROLLBACK` are instrumented operations, not free
 

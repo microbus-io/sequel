@@ -1504,7 +1504,7 @@ func TestMigrate_ATransactionHoldsItsOwnLock(t *testing.T) {
 	var attempts atomic.Int32
 	extendMigrationLock = func(context.Context, *DB, string, int, string) error {
 		attempts.Add(1)
-		return errors.New("database is locked")
+		return ErrLockContention
 	}
 
 	for _, dsn := range []string{

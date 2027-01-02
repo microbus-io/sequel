@@ -205,7 +205,7 @@ func TestConn_TransactRetriesOnItsConnection(t *testing.T) {
 			return err
 		}
 		if attempts < 3 {
-			return errors.New("deadlock detected")
+			return sequel.ErrLockContention
 		}
 		return nil
 	})

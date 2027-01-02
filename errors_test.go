@@ -17,12 +17,16 @@ limitations under the License.
 package sequel
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	stderrors "errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -77,6 +81,22 @@ func TestErrors_OperationErrorsCarryStackTrace(t *testing.T) {
 	assert.Contains(err.Error(), "no_such_table", "the wrapper must not alter the error message")
 }
 
+// assertTextIsNotClassified checks that an error that has each text, but no driver's error in its chain, is not
+// recognized by is: bare, traced, wrapped, joined, or quoted by another error's message.
+func assertTextIsNotClassified(t *testing.T, is func(error) bool, texts []string) {
+	t.Helper()
+	assert := testarossa.For(t)
+	for _, text := range texts {
+		plain := stderrors.New(text)
+		assert.False(is(plain), "bare: %s", text)
+		assert.False(is(errors.Trace(plain)), "traced: %s", text)
+		assert.False(is(fmt.Errorf("op failed: %w", plain)), "wrapped: %s", text)
+		assert.False(is(errors.Join(stderrors.New("op failed"), plain)), "joined: %s", text)
+		assert.False(is(fmt.Errorf("%w, %w", stderrors.New("op failed"), plain)), "one of two: %s", text)
+		assert.False(is(errors.New("no user is named '%s'", text)), "quoted: %s", text)
+	}
+}
+
 func TestErrors_IsLockContentionError(t *testing.T) {
 	t.Parallel()
 	assert := testarossa.For(t)
@@ -98,36 +118,36 @@ func TestErrors_IsLockContentionError(t *testing.T) {
 	// Typed errors are also found through a wrapped chain.
 	assert.True(IsLockContentionError(errors.Join(errors.New("op failed"), &pgconn.PgError{Code: "40P01"})))
 
-	// Substring fallback (drivers whose typed error isn't in the chain, e.g. text-only messages).
-	retryable := []string{
-		"SQLITE_BUSY: database is locked",                            // SQLite busy
-		"database table is locked: database is deadlocked (6)",       // SQLite shared-cache (SQLITE_LOCKED)
-		"SQLITE_LOCKED: database table is locked",                    // SQLite locked
-		"Error 1213: Deadlock found when trying to get lock",         // MySQL
-		"Error 1205: Lock wait timeout exceeded",                     // MySQL
-		"ERROR: deadlock detected (SQLSTATE 40P01)",                  // PostgreSQL
-		"mssql: Transaction was chosen as the deadlock victim",       // SQL Server 1205
-		"mssql: Lock request time out period exceeded",               // SQL Server 1222
-		"restart transaction: TransactionRetryWithProtoRefreshError", // CockroachDB
-	}
-	for _, msg := range retryable {
-		assert.True(IsLockContentionError(errors.New(msg)), "should be retryable: %s", msg)
-	}
+	// The sentinel for contention raised on purpose, bare or wrapped.
+	assert.True(IsLockContentionError(ErrLockContention))
+	assert.True(IsLockContentionError(errors.Trace(ErrLockContention)))
+	assert.True(IsLockContentionError(fmt.Errorf("injected: %w", ErrLockContention)))
+	assert.True(IsLockContentionError(errors.Join(errors.New("op failed"), ErrLockContention)))
+	assert.True(IsLockContentionError(fmt.Errorf("%w, %w", errors.New("op failed"), ErrLockContention)))
+	assert.False(IsLockContentionError(errors.New(ErrLockContention.Error())))
 
-	notRetryable := []string{
-		"",
-		"syntax error near ')'",
-		"UNIQUE constraint failed: users.email",
-		"connection refused",
-		"no such table: users",
-	}
-	for _, msg := range notRetryable {
-		if msg == "" {
-			assert.False(IsLockContentionError(nil))
-			continue
-		}
-		assert.False(IsLockContentionError(errors.New(msg)), "should not be retryable: %s", msg)
-	}
+	assert.False(IsLockContentionError(nil))
+	assertTextIsNotClassified(t, IsLockContentionError, []string{
+		"SQLITE_BUSY",
+		"database is locked",
+		"SQLITE_LOCKED",
+		"database table is locked",
+		"database is deadlocked",
+		"Deadlock found",
+		"Lock wait timeout",
+		"deadlock detected",
+		"deadlock victim",
+		"was deadlocked",
+		"Lock request time out",
+		"restart transaction",
+		"RETRY_SERIALIZABLE",
+		"RETRY_WRITE_TOO_OLD",
+		"database is locked (5) (SQLITE_BUSY)", // SQLite
+		"Error 1213 (40001): Deadlock found when trying to get lock",              // MySQL
+		"ERROR: deadlock detected (SQLSTATE 40P01)",                               // PostgreSQL
+		"mssql: Transaction was chosen as the deadlock victim (1205)",             // SQL Server
+		"ERROR: restart transaction: TransactionRetryWithProtoRefreshError (...)", // CockroachDB
+	})
 }
 
 func TestErrors_IsUndefinedTableError(t *testing.T) {
@@ -166,30 +186,49 @@ func TestErrors_IsUndefinedTableError(t *testing.T) {
 	assert.True(IsUndefinedTableError(&pgconn.PgError{Code: "42P01",
 		Message: `relation "nope" does not exist`, Routine: "NewUndefinedRelationError"})) // CockroachDB
 
-	// Substring fallback.
-	undefined := []string{
+	assert.False(IsUndefinedTableError(nil))
+	assertTextIsNotClassified(t, IsUndefinedTableError, []string{
+		"no such table",
+		"Error 1146",
+		"SQLSTATE 42P01",
+		"Invalid object name",
 		"SQL logic error: no such table: users (1)",               // SQLite
 		"Error 1146 (42S02): Table 'db.users' doesn't exist",      // MySQL, MariaDB
 		`ERROR: relation "users" does not exist (SQLSTATE 42P01)`, // PostgreSQL
-		"mssql: Invalid object name 'users'.",                     // SQL Server
+		"mssql: Invalid object name 'users'. (208)",               // SQL Server
+	})
+}
+
+// SQLite's missing table is told by the message of the driver's own error. Neither the text of an error that wraps
+// another of SQLite's errors, nor the data that SQLite quotes in one, makes it a missing table.
+func TestErrors_SQLiteUndefinedTable(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	db := newSQLiteDB(t)
+	_, err := db.Exec("CREATE TABLE present (id INT PRIMARY KEY, j TEXT)")
+	assert.NoError(err)
+	_, err = db.Exec("INSERT INTO present (id) VALUES (1)")
+	assert.NoError(err)
+
+	_, missing := db.Exec("INSERT INTO absent (id) VALUES (1)")
+	assert.True(IsUndefinedTableError(missing), "%v", missing)
+	assert.True(IsUndefinedTableError(fmt.Errorf("saving: %w", missing)), "%v", missing)
+	assert.True(IsUndefinedTableError(errors.Join(errors.New("op failed"), missing)), "%v", missing)
+	assert.False(IsUndefinedTableError(fmt.Errorf("saving: %v", missing)), "flattened: %v", missing) //nolint:errorlint // flattened on purpose
+
+	_, duplicate := db.Exec("INSERT INTO present (id) VALUES (1)")
+	assert.Error(duplicate)
+	assert.False(IsUndefinedTableError(fmt.Errorf("no such table: %w", duplicate)))
+	_, err = db.Exec(`SELECT "x"."no such table: y" FROM present`)
+	assert.Contains(err.Error(), "no such table: y")
+	assert.False(IsUndefinedTableError(err), "a column: %v", err)
+	var v any
+	err = db.QueryRow("SELECT json_extract('{}', ?)", "no such table: y").Scan(&v)
+	if assert.Error(err) {
+		assert.Contains(err.Error(), "no such table: y")
+		assert.False(IsUndefinedTableError(err), "an argument: %v", err)
 	}
-	for _, msg := range undefined {
-		assert.True(IsUndefinedTableError(errors.New(msg)), "should be undefined table: %s", msg)
-	}
-	defined := []string{
-		"syntax error near ')'",
-		"connection refused",
-		"SQL logic error: no such column: name (1)",
-		"SQLITE_BUSY: database is locked",
-		`ERROR: missing FROM-clause entry for table "f" (SQLSTATE 42P01)`, // PostgreSQL
-		`ERROR: invalid reference to FROM-clause entry for table "users" (SQLSTATE 42P01)`, // PostgreSQL
-		`ERROR: no data source matches prefix: f in this context (SQLSTATE 42P01)`,         // CockroachDB
-		`ERROR: no data source matches pattern: f.* (SQLSTATE 42P01)`,                      // CockroachDB
-	}
-	for _, msg := range defined {
-		assert.False(IsUndefinedTableError(errors.New(msg)), "should not be undefined table: %s", msg)
-	}
-	assert.False(IsUndefinedTableError(nil))
 }
 
 func TestErrors_IsDuplicateKeyError(t *testing.T) {
@@ -225,31 +264,19 @@ func TestErrors_IsDuplicateKeyError(t *testing.T) {
 	assert.False(IsDuplicateKeyError(&mysql.MySQLError{Number: 1366, Message: "Incorrect value: 'UNIQUE constraint failed'"}))
 	assert.False(IsDuplicateKeyError(mssql.Error{Number: 245, Message: "Conversion failed: 'Cannot insert duplicate key'"}))
 
-	// Substring fallback.
-	duplicate := []string{
-		"constraint failed: UNIQUE constraint failed: users.email (2067)",                                 // SQLite
-		"Error 1062 (23000): Duplicate entry '1' for key 'users.PRIMARY'",                                 // MySQL, MariaDB
-		`ERROR: duplicate key value violates unique constraint "users_pkey" (SQLSTATE 23505)`,             // PostgreSQL, CockroachDB
-		`ERROR: could not create unique index "users_email" (SQLSTATE 23505)`,                             // PostgreSQL
-		"mssql: Violation of PRIMARY KEY constraint 'PK'. Cannot insert duplicate key in object 'users'.", // SQL Server 2627
-		"mssql: Cannot insert duplicate key row in object 'users' with unique index 'users_email'.",       // SQL Server 2601
-		"mssql: The CREATE UNIQUE INDEX statement terminated because a duplicate key was found.",          // SQL Server 1505
-	}
-	for _, msg := range duplicate {
-		assert.True(IsDuplicateKeyError(errors.New(msg)), "should be a duplicate key: %s", msg)
-	}
-	other := []string{
-		"syntax error near ')'",
-		"connection refused",
-		"constraint failed: NOT NULL constraint failed: users.email (1299)",
-		"constraint failed: FOREIGN KEY constraint failed (787)",
-		"Error 1826 (HY000): Duplicate foreign key constraint name 'fk'",
-		`ERROR: relation "users" already exists (SQLSTATE 42P07)`,
-		"mssql: There is already an object named 'users' in the database.",
-	}
-	for _, msg := range other {
-		assert.False(IsDuplicateKeyError(errors.New(msg)), "should not be a duplicate key: %s", msg)
-	}
+	assertTextIsNotClassified(t, IsDuplicateKeyError, []string{
+		"UNIQUE constraint failed",
+		"Error 1062",
+		"Duplicate entry",
+		"SQLSTATE 23505",
+		"duplicate key value violates",
+		"Cannot insert duplicate key",
+		"a duplicate key was found",
+		"constraint failed: UNIQUE constraint failed: users.email (2067)",                     // SQLite
+		"Error 1062 (23000): Duplicate entry '1' for key 'users.PRIMARY'",                     // MySQL, MariaDB
+		`ERROR: duplicate key value violates unique constraint "users_pkey" (SQLSTATE 23505)`, // PostgreSQL, CockroachDB
+		"mssql: Violation of PRIMARY KEY constraint 'PK'. Cannot insert duplicate key (2627)", // SQL Server
+	})
 }
 
 func TestErrors_IsConnectionError(t *testing.T) {
@@ -264,6 +291,9 @@ func TestErrors_IsConnectionError(t *testing.T) {
 	assert.True(IsConnectionError(io.EOF))
 	assert.True(IsConnectionError(io.ErrUnexpectedEOF))
 	assert.True(IsConnectionError(mysql.ErrInvalidConn))
+	assert.True(IsConnectionError(pgconn.ErrConnClosed))
+	assert.True(IsConnectionError(mssql.RetryableError{}))
+	assert.True(IsConnectionError(syscall.ECONNRESET))
 	assert.True(IsConnectionError(&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}))
 	assert.True(IsConnectionError(&pgconn.ConnectError{}))
 	assert.True(IsConnectionError(mssql.StreamError{}))
@@ -298,32 +328,119 @@ func TestErrors_IsConnectionError(t *testing.T) {
 	assert.False(IsConnectionError(&mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'server has gone away' for key 'PRIMARY'"}))
 	assert.False(IsConnectionError(mssql.Error{Number: 2627, Message: "duplicate key value is (transport-level error)"}))
 
-	// Substring fallback, for errors whose driver type is not in the chain.
-	lost := []string{
-		"dial tcp 127.0.0.1:5432: connect: connection refused",
-		"read tcp 127.0.0.1:5432: read: connection reset by peer",
-		"write: broken pipe",
+	// What a driver reports as plain text is matched by the complete message of an error that wraps no other.
+	for msg := range plainConnectionErrors {
+		plain := stderrors.New(msg)
+		assert.True(IsConnectionError(plain), "%s", msg)
+		assert.True(IsConnectionError(errors.Trace(plain)), "traced: %s", msg)
+		assert.True(IsConnectionError(fmt.Errorf("exec: %w", plain)), "wrapped: %s", msg)
+		assert.True(IsConnectionError(errors.Join(errors.New("op failed"), plain)), "joined: %s", msg)
+		assert.True(IsConnectionError(fmt.Errorf("%w, %w", errors.New("op failed"), plain)), "one of two: %s", msg)
+		assert.False(IsConnectionError(errors.New("no user is named '%s'", msg)), "quoted: %s", msg)
+		assert.False(IsConnectionError(errors.New(msg, errors.New("op failed"))), "the message of a wrapper: %s", msg)
+		assert.False(IsConnectionError(errors.Join(context.Canceled, plain)), "beside a cancellation: %s", msg)
+	}
+	// A nil pointer in the chain, whose methods panic
+	assert.False(IsConnectionError(fmt.Errorf("dial: %w", (*fs.PathError)(nil))))
+
+	assertTextIsNotClassified(t, IsConnectionError, []string{
+		"connection refused",
+		"connection reset",
+		"broken pipe",
+		"a bad connection",
 		"driver: bad connection",
 		"unexpected EOF",
-		"read tcp 127.0.0.1:3306: i/o timeout",
+		"i/o timeout",
 		"server closed the connection unexpectedly",
 		"conn closed",
 		"invalid connection",
-		"MySQL server has gone away",
+		"server has gone away",
+		"Lost connection to",
+		"transport-level error",
+		"dial tcp 127.0.0.1:5432: connect: connection refused",
+		"read tcp 127.0.0.1:5432: read: connection reset by peer",
 		"Lost connection to MySQL server during query",
-		"A transport-level error has occurred when receiving results from the server",
+	})
+}
+
+// unwritableConn is a connection that delivers what the server sent first and then fails to send anything.
+type unwritableConn struct {
+	net.Conn
+	received *bytes.Reader
+}
+
+func (c unwritableConn) Read(b []byte) (int, error) { return c.received.Read(b) }
+func (unwritableConn) Write([]byte) (int, error)    { return 0, syscall.EPIPE }
+func (unwritableConn) Close() error                 { return nil }
+
+// The MySQL driver reports a connection lost while it logs in as an unexported sentinel. This gets it from the driver
+// itself, so that an upgrade that rewords it is noticed.
+func TestErrors_MySQLConnectionLostAtLogin(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+
+	greeting := []byte("\x0a8.0.0\x00" + "\x01\x00\x00\x00" + "12345678\x00" + // Protocol, version, thread, scramble
+		"\x00\x82" + "\x2d" + "\x02\x00" + "\x08\x00" + "\x15" + // Capabilities, charset, status, scramble length
+		strings.Repeat("\x00", 10) + "123456789012\x00" + "mysql_native_password\x00")
+	greeting = append([]byte{byte(len(greeting)), 0, 0, 0}, greeting...)
+	mysql.RegisterDialContext("sequel-unwritable", func(context.Context, string) (net.Conn, error) {
+		return unwritableConn{received: bytes.NewReader(greeting)}, nil
+	})
+	db, err := Open("mysql", "root:root@sequel-unwritable(server)/db")
+	assert.Must(assert.NoError(err))
+	defer db.Close()
+	err = db.PingContext(t.Context())
+	if assert.Error(err) {
+		assert.Equal("bad connection", err.Error())
+		assert.True(IsConnectionError(err))
 	}
-	for _, msg := range lost {
-		assert.True(IsConnectionError(errors.New(msg)), "should be a connection error: %s", msg)
-	}
-	statement := []string{
-		"syntax error near ')'",
-		"UNIQUE constraint failed: users.email",
-		"no such table: users",
-		"SQLITE_BUSY: database is locked",
-		"value too long for type character varying(4)",
-	}
-	for _, msg := range statement {
-		assert.False(IsConnectionError(errors.New(msg)), "should not be a connection error: %s", msg)
+}
+
+// The SQL Server driver flattens an error of the TLS handshake into text. This gets it from the driver itself, so that
+// an upgrade that rewords it is noticed.
+func TestErrors_SQLServerConnectionLostInTLSHandshake(t *testing.T) {
+	t.Parallel()
+
+	for reply, expected := range map[string]string{
+		"":             "TLS Handshake failed: cannot read handshake packet: EOF",
+		"\x12\x01\x00": "TLS Handshake failed: cannot read handshake packet: unexpected EOF",
+	} {
+		t.Run(expected, func(t *testing.T) {
+			t.Parallel()
+			assert := testarossa.For(t)
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			assert.Must(assert.NoError(err))
+			defer listener.Close()
+			go func() {
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					readPacket := func() {
+						header := make([]byte, 8)
+						if _, err := io.ReadFull(conn, header); err == nil {
+							_, _ = io.CopyN(io.Discard, conn, int64(header[2])<<8+int64(header[3])-8)
+						}
+					}
+					readPacket() // PRELOGIN
+					// The reply asks for encryption: VERSION at 11 of 6 bytes, ENCRYPTION at 17 of 1 byte, terminator
+					_, _ = conn.Write([]byte("\x04\x01\x00\x1a\x00\x00\x01\x00" +
+						"\x00\x00\x0b\x00\x06" + "\x01\x00\x11\x00\x01" + "\xff" + "\x10\x00\x00\x00\x00\x00" + "\x01"))
+					readPacket() // The client's hello
+					_, _ = conn.Write([]byte(reply))
+					conn.Close()
+				}
+			}()
+			db, err := Open("mssql", "sqlserver://sa:sa@"+listener.Addr().String()+"?encrypt=true&TrustServerCertificate=true")
+			assert.Must(assert.NoError(err))
+			defer db.Close()
+			err = db.PingContext(t.Context())
+			if assert.Error(err) {
+				assert.Equal(expected, err.Error())
+				assert.True(IsConnectionError(err))
+			}
+		})
 	}
 }

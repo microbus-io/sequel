@@ -31,6 +31,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -413,20 +414,26 @@ func callerChoseTimeZone(dsn string) bool {
 	return false
 }
 
+// ErrLockContention is lock contention that no database reported. [IsLockContentionError] recognizes it, wrapped or
+// not, so [DB.Transact] retries a function that returns it. It is for code that raises contention on purpose, such as
+// fault injection in tests.
+var ErrLockContention = errors.New("lock contention")
+
 // IsLockContentionError returns true if the error indicates database lock contention or a deadlock.
 // Such errors are transient and the operation can typically be retried.
-// Recognizes lock errors from SQLite, MySQL, PostgreSQL, SQL Server, and CockroachDB.
+// Recognizes lock errors from SQLite, MySQL, MariaDB, PostgreSQL, SQL Server, and CockroachDB, and
+// [ErrLockContention].
 //
-// An error carrying a driver's native error type is classified by its code alone, immune to message wording,
-// localization, and user data appearing in the message. A substring match is used only when no driver type is
-// present in the chain (e.g. some wrapped or text-only CockroachDB retry errors).
+// The error is classified by the code of the driver's own error, which must be in its chain, and never by its text,
+// which can hold user data. An error that was flattened into text, such as with %v rather than %w, is not recognized.
 func IsLockContentionError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, ErrLockContention) {
+		return true
+	}
 
-	// A typed error decides by its code. Falling through to the message once took a duplicate key whose value
-	// read "restart transaction" for contention, and Transact re-ran a closure that was not safe to repeat.
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		// 40P01 deadlock_detected, 40001 serialization_failure (PostgreSQL and CockroachDB).
@@ -452,30 +459,6 @@ func IsLockContentionError(err error) bool {
 		}
 		return false
 	}
-
-	return isLockContentionMessage(err.Error())
-}
-
-// isLockContentionMessage is the substring fallback for lock/deadlock errors whose native driver type
-// is not in the error chain.
-func isLockContentionMessage(msg string) bool {
-	switch {
-	case strings.Contains(msg, "SQLITE_BUSY"), strings.Contains(msg, "database is locked"),
-		strings.Contains(msg, "SQLITE_LOCKED"), strings.Contains(msg, "database table is locked"),
-		strings.Contains(msg, "database is deadlocked"): // SQLite (BUSY / LOCKED)
-		return true
-	case strings.Contains(msg, "Deadlock found"), strings.Contains(msg, "Lock wait timeout"): // MySQL
-		return true
-	case strings.Contains(msg, "deadlock detected"): // PostgreSQL
-		return true
-	case strings.Contains(msg, "deadlock victim"), strings.Contains(msg, "was deadlocked"),
-		strings.Contains(msg, "Lock request time out"): // SQL Server
-		return true
-	case strings.Contains(msg, "restart transaction"), // CockroachDB
-		strings.Contains(msg, "RETRY_SERIALIZABLE"),
-		strings.Contains(msg, "RETRY_WRITE_TOO_OLD"):
-		return true
-	}
 	return false
 }
 
@@ -485,8 +468,8 @@ func isLockContentionMessage(msg string) bool {
 // the same SQLSTATE 42P01. SQLite is the exception: it reports a qualified star whose qualifier names no table
 // (SELECT f.* FROM t) as "no such table: f", and this returns true for it.
 //
-// As with [IsLockContentionError], the driver's native error code is preferred, and a substring match is the
-// fallback for errors whose driver type is not in the chain.
+// As with [IsLockContentionError], the driver's own error must be in the chain: an error that was flattened into text is
+// not recognized.
 func IsUndefinedTableError(err error) bool {
 	if err == nil {
 		return false
@@ -509,24 +492,11 @@ func IsUndefinedTableError(err error) bool {
 		// 208 invalid object name.
 		return msErr.Number == 208
 	}
-	// SQLite reports a missing table with the generic SQLITE_ERROR result code, so only its message tells it apart.
-	return isUndefinedTableMessage(err.Error())
-}
-
-// isUndefinedTableMessage is the substring match for missing-table errors whose native driver type is not in the
-// error chain, and for SQLite's, which carry no distinct code.
-func isUndefinedTableMessage(msg string) bool {
-	switch {
-	case isFromClauseEntryMessage(msg): // PostgreSQL, CockroachDB: a bad qualifier, under the same 42P01
-		return false
-	case strings.Contains(msg, "no such table"): // SQLite
-		return true
-	case strings.Contains(msg, "Error 1146"): // MySQL, MariaDB
-		return true
-	case strings.Contains(msg, "SQLSTATE 42P01"): // PostgreSQL, CockroachDB
-		return true
-	case strings.Contains(msg, "Invalid object name"): // SQL Server
-		return true
+	var liteErr *sqlite.Error
+	if errors.As(err, &liteErr) {
+		// SQLite reports a missing table with the generic SQLITE_ERROR, so only the message tells it apart. Its start,
+		// because other messages under that code quote the statement or its arguments.
+		return liteErr.Code() == 1 && strings.HasPrefix(liteErr.Error(), "SQL logic error: no such table: ")
 	}
 	return false
 }
@@ -555,8 +525,8 @@ func isFromClauseEntryMessage(msg string) bool {
 // Inside [DB.Transact], the failed statement rolls the transaction back even if the closure handles the error, so test
 // the error that Transact returns. On PostgreSQL and CockroachDB, the failure aborts any transaction it happens in.
 //
-// As with [IsLockContentionError], the driver's native error code is preferred, and a substring match is the
-// fallback for errors whose driver type is not in the chain.
+// As with [IsLockContentionError], the driver's own error must be in the chain: an error that was flattened into text is
+// not recognized.
 func IsDuplicateKeyError(err error) bool {
 	if err == nil {
 		return false
@@ -605,22 +575,6 @@ func IsDuplicateKeyError(err error) bool {
 		}
 		return false
 	}
-	return isDuplicateKeyMessage(err.Error())
-}
-
-// isDuplicateKeyMessage is the substring fallback for duplicate-key errors whose native driver type is not in the
-// error chain.
-func isDuplicateKeyMessage(msg string) bool {
-	switch {
-	case strings.Contains(msg, "UNIQUE constraint failed"): // SQLite
-		return true
-	case strings.Contains(msg, "Error 1062"), strings.Contains(msg, "Duplicate entry"): // MySQL, MariaDB
-		return true
-	case strings.Contains(msg, "SQLSTATE 23505"), strings.Contains(msg, "duplicate key value violates"): // PostgreSQL, CockroachDB
-		return true
-	case strings.Contains(msg, "Cannot insert duplicate key"), strings.Contains(msg, "a duplicate key was found"): // SQL Server
-		return true
-	}
 	return false
 }
 
@@ -639,8 +593,9 @@ func isDuplicateKeyMessage(msg string) bool {
 // max_allowed_packet, and the driver reports the lost connection. A caller that retries a statement on a
 // connection error must therefore bound the retries.
 //
-// As with [IsLockContentionError], the driver's native error code is preferred, and a substring match is the
-// fallback for errors whose driver type is not in the chain.
+// As with [IsLockContentionError], the error is classified by the driver's own error, or one of the network or of
+// database/sql, which must be in its chain: an error that was flattened into text is not recognized. The drivers report
+// a few lost connections as plain text, and those are recognized only by their complete message.
 func IsConnectionError(err error) bool {
 	if err == nil {
 		return false
@@ -651,7 +606,7 @@ func IsConnectionError(err error) bool {
 	}
 	if errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, mysql.ErrInvalidConn) {
+		errors.Is(err, mysql.ErrInvalidConn) || errors.Is(err, pgconn.ErrConnClosed) {
 		return true
 	}
 
@@ -705,26 +660,31 @@ func IsConnectionError(err error) bool {
 	if errors.As(err, &netErr) || errors.As(err, &connectErr) || errors.As(err, &streamErr) {
 		return true
 	}
-	return isConnectionMessage(err.Error())
+	return isPlainConnectionError(err)
 }
 
-// isConnectionMessage is the substring fallback for connection errors whose native driver type is not in the
-// error chain.
-func isConnectionMessage(msg string) bool {
-	switch {
-	case strings.Contains(msg, "connection refused"), strings.Contains(msg, "connection reset"),
-		strings.Contains(msg, "broken pipe"), strings.Contains(msg, "bad connection"),
-		strings.Contains(msg, "unexpected EOF"), strings.Contains(msg, "i/o timeout"): // the socket, any driver
-		return true
-	case strings.Contains(msg, "server closed the connection unexpectedly"), strings.Contains(msg, "conn closed"): // PostgreSQL
-		return true
-	case strings.Contains(msg, "invalid connection"), strings.Contains(msg, "server has gone away"),
-		strings.Contains(msg, "Lost connection to"): // MySQL, MariaDB
-		return true
-	case strings.Contains(msg, "transport-level error"): // SQL Server
-		return true
+// plainConnectionErrors are the complete messages of the lost connections that a driver reports as plain text, with no
+// type or exported sentinel to tell them by.
+var plainConnectionErrors = map[string]bool{
+	// go-sql-driver/mysql's errBadConnNoWrite, which it turns into driver.ErrBadConn except while connecting
+	"bad connection": true,
+	// go-mssqldb, when the server hangs up during the TLS handshake
+	"TLS Handshake failed: cannot read handshake packet: EOF":            true,
+	"TLS Handshake failed: cannot read handshake packet: unexpected EOF": true,
+}
+
+// isPlainConnectionError reports whether an error in err's tree that wraps no other is one of plainConnectionErrors.
+func isPlainConnectionError(err error) bool {
+	if v := reflect.ValueOf(err); !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+		return false // The methods of a nil pointer may panic
 	}
-	return false
+	switch x := err.(type) {
+	case interface{ Unwrap() error }:
+		return isPlainConnectionError(x.Unwrap())
+	case interface{ Unwrap() []error }:
+		return slices.ContainsFunc(x.Unwrap(), isPlainConnectionError)
+	}
+	return plainConnectionErrors[err.Error()]
 }
 
 // Close closes the database connection.
@@ -1192,6 +1152,8 @@ func transactBackoff(n int) {
 // transaction fails on lock contention or a deadlock, it is retried with a short jittered backoff.
 // Because a retry re-executes fn from the start in a new transaction, fn must be safe to run more than
 // once; any non-transactional side effects it performs (in-memory changes, channel sends) may repeat.
+// An error that fn returns is retried if [IsLockContentionError] recognizes it, so wrap a statement's error with %w
+// rather than %v.
 //
 // The Tx passed to fn records the first statement error and short-circuits the remaining statements, so
 // fn cannot commit partial work even if it does not check every statement's error. For SQL Server,

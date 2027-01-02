@@ -18,8 +18,10 @@ package fixtures
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
+	"github.com/microbus-io/errors"
 	"github.com/microbus-io/sequel"
 	"github.com/microbus-io/testarossa"
 )
@@ -78,4 +80,54 @@ func TestTransact_RollsBackAndSurfacesIgnoredError(t *testing.T) {
 	var n int
 	assert.NoError(db.QueryRow("SELECT COUNT(*) FROM tx_partial").Scan(&n))
 	assert.Equal(0, n)
+}
+
+// TestTransact_RetriesContentionNotItsText: an error that the closure returns is retried for what it is, not for what
+// it says. One that quotes a user's value once ran the closure again and again.
+func TestTransact_RetriesContentionNotItsText(t *testing.T) {
+	t.Parallel()
+	assert := testarossa.For(t)
+	ctx := t.Context()
+
+	db := newTestDB(t)
+	_, err := db.Exec("CREATE TABLE tx_retried (id INT)")
+	assert.Must(assert.NoError(err))
+
+	for _, text := range []string{"database is locked", "deadlock detected", "no user is named 'restart transaction'"} {
+		attempts := 0
+		failure := errors.New(text)
+		err = db.Transact(ctx, func(tx *sequel.Tx) error {
+			attempts++
+			return failure
+		})
+		assert.True(errors.Is(err, failure), "%s: %v", text, err)
+		assert.Equal(1, attempts, "%s", text)
+	}
+
+	for _, contention := range []error{
+		sequel.ErrLockContention,
+		errors.Trace(sequel.ErrLockContention),
+		fmt.Errorf("injected: %w", sequel.ErrLockContention),
+		errors.Join(errors.New("op failed"), sequel.ErrLockContention),
+	} {
+		_, err = db.Exec("DELETE FROM tx_retried")
+		assert.NoError(err)
+		attempts := 0
+		err = db.Transact(ctx, func(tx *sequel.Tx) error {
+			attempts++
+			if _, err := tx.ExecContext(ctx, "INSERT INTO tx_retried (id) VALUES (?)", attempts); err != nil {
+				return err
+			}
+			if attempts < 3 {
+				return contention
+			}
+			return nil
+		})
+		assert.NoError(err)
+		assert.Equal(3, attempts, "%v", contention)
+		var n, id int
+		assert.NoError(db.QueryRow("SELECT COUNT(*), MAX(id) FROM tx_retried").Scan(&n, &id))
+		assert.Equal(1, n, "only the last attempt commits")
+		assert.Equal(3, id)
+	}
 }
