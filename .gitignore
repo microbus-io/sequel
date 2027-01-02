@@ -7,3 +7,7 @@
 *.sqlite3
 !/codegen/bundle/*
 /_*.md
+
+# Local workspace
+/go.work
+/go.work.sum
